@@ -201,7 +201,9 @@ HAS_PROJECT_INFO=false
 HAS_FLAG_IMAGES=false
 OXKAT_STAGE=""
 TARGET_VALUE=""
-PREVIEW_RETENTION="selected"
+# - An empty value indicates that preview retention was not explicitly requested.
+# - The OXKAT runner applies its default for stages supporting previews.
+PREVIEW_RETENTION=""
 
 for arg in "${OXKAT_ARGS[@]}"; do
 	case "$arg" in
