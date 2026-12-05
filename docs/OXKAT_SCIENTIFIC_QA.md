@@ -137,3 +137,53 @@ existing pipeline scientific assessment.
 
 Do not write a retrospective diagnostic report into an existing
 retained artifact directory.
+
+## Task-aware CASA log diagnostics
+
+Scientific log parsing reconstructs multiline warning records and
+per-spectral-window solver statistics.
+
+Gaincal, bandpass and fluxscale task boundaries provide scientific
+operation associations when available.
+
+Repeated operations writing or appending to the same calibration
+table remain distinct.
+
+Solver interval statistics are reported separately from the validity
+of stored calibration parameter elements.
+
+Flux-density measurements include the transfer calibrator, reference
+frequency, reported flux density, uncertainty, SNR and sample count.
+
+Observed task completion and output-table writes are retained as
+execution evidence. They are not scientific acceptance decisions.
+
+## Temporal calibration diagnostics
+
+Single-parameter-channel calibration solutions are grouped by comparable
+antenna, field, spectral window, observation and parameter coordinates.
+
+Temporal statistics include within-series amplitude or real-parameter
+variation and wrapped phase changes between available solutions.
+
+Global phase dispersion is not interpreted as temporal instability.
+
+Frequency-resolved bandpass temporal diagnostics are not implemented
+by this initial single-channel measurement.
+
+Calibration parameter units are retained when explicitly declared.
+
+All-zero stored SNR values are identified as uninformative solver
+metadata rather than interpreted as scientific failure.
+
+## Logs-only standalone validation
+
+Use --logs-only to inspect scientific logs and working-MS spectral
+metadata without reading visibility flag or calibration parameter arrays.
+
+This mode is intended for standalone diagnostic development.
+
+Its report is explicitly marked LOGS_ONLY and cannot be interpreted
+as a complete scientific QA measurement.
+
+Production scientific QA continues to use the full measurement mode.

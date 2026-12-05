@@ -553,3 +553,438 @@ def test_report_size_limit_preserves_primary_summary(monkeypatch):
 	assert document['summary'] == report['summary']
 	assert document['diagnostics']['details_omitted'] is True
 	assert document['diagnostics']['omitted_sections'] == ['large_detail']
+	
+def test_multiline_warning_records_preserve_scientific_coordinates(tmp_path):
+	"""Attach coordinate continuations before mirrored-log deduplication."""
+	first = (
+		' Insufficient unflagged antennas to proceed with this solve.\n'
+		'   (time=2020/01/01/01:02:03.4 field=0 spw=0 chan=5)\n'
+	)
+
+	second = (
+		' Insufficient unflagged antennas to proceed with this solve.\n'
+		'   (time=2020/01/01/01:02:03.4 field=0 spw=0 chan=6)\n'
+	)
+
+	(tmp_path / 'aggregate.log').write_text(first + second + first)
+	(tmp_path / 'task.log').write_text(first + second + first)
+
+	result = qa.scan_scientific_logs(tmp_path, qa.Budget(30))
+
+	assert result['raw_record_counts']['insufficient_unflagged_antennas'] == 6
+
+	assert result['deduplicated_record_counts'][
+		'insufficient_unflagged_antennas'
+	] == 3
+
+	assert result['unmapped_warning_records'] == 0
+	assert result['warning_context_count'] == 1
+
+	context = result['warning_contexts'][0]
+
+	assert context['channel_count'] == 2
+	assert context['channel_ranges'] == [[5, 6]]
+
+
+def test_warning_coordinates_do_not_cross_unrelated_lines(tmp_path):
+	"""Do not associate a warning with coordinates from a later operation."""
+	text = (
+		'Insufficient unflagged antennas to proceed with this solve.\n'
+		'Unrelated execution message\n'
+		'(time=2020/01/01/01:02:03.4 field=0 spw=0 chan=5)\n'
+	)
+
+	(tmp_path / 'task.log').write_text(text)
+
+	result = qa.scan_scientific_logs(tmp_path, qa.Budget(30))
+
+	assert result['unmapped_warning_records'] == 1
+	assert result['warning_context_count'] == 0
+
+
+def test_warning_state_does_not_cross_log_file_boundaries(tmp_path):
+	"""Never reconstruct a logical warning using two separate files."""
+	(tmp_path / 'a.log').write_text(
+		'Insufficient unflagged antennas to proceed with this solve.\n'
+	)
+
+	(tmp_path / 'b.log').write_text(
+		'(time=2020/01/01/01:02:03.4 field=0 spw=0 chan=5)\n'
+	)
+
+	result = qa.scan_scientific_logs(tmp_path, qa.Budget(30))
+
+	assert result['unmapped_warning_records'] == 1
+	assert result['warning_context_count'] == 0
+	
+def _gaincal_log(start, end, table, field, spw_counts):
+	"""Construct a synthetic CASA task using the observed multiline format."""
+	lines = [
+		f'{start} INFO gaincal::::+ ##### Begin Task: gaincal #####',
+		f'{start} INFO gaincal:::: gaincal(vis="test.ms",caltable="/private/{table}",field="{field}",spw="",',
+		f'{start} INFO Calibrater::solve For solint = inf, found 4 solution intervals.',
+		f'{end} INFO Calibrater::solve Found good G Jones solutions in 4 solution intervals.',
+		f'{end} INFO gaincal:::: Calibration solve statistics per spw: (expected/attempted/succeeded):'
+	]
+
+	for spw, expected, attempted, succeeded in spw_counts:
+		lines.append(
+			f'{end} INFO gaincal:::: Spw {spw}: {expected}/{attempted}/{succeeded}'
+		)
+
+	lines.append(f'{end} INFO gaincal:::: ##### End Task: gaincal #####')
+
+	return '\n'.join(lines) + '\n'
+
+
+def test_multiline_solver_statistics_preserve_repeated_table_operations(tmp_path):
+	"""Repeated gaincal operations remain distinct even with one output table."""
+	first = _gaincal_log(
+		'2026-01-01 10:00:00',
+		'2026-01-01 10:00:10',
+		'cal_1GC_test.G2',
+		'calibrator_a',
+		[(0, 4, 4, 3), (1, 2, 2, 2)]
+	)
+
+	second = _gaincal_log(
+		'2026-01-01 10:00:11',
+		'2026-01-01 10:00:20',
+		'cal_1GC_test.G2',
+		'calibrator_b',
+		[(0, 4, 4, 4)]
+	)
+
+	(tmp_path / 'casa-reference.log').write_text(first + second)
+	(tmp_path / 'mirrored.log').write_text(first + second)
+
+	result = qa.scan_scientific_logs(tmp_path, qa.Budget(30))
+	solver = result['solver_intervals']
+
+	assert solver['record_count'] == 3
+	assert solver['expected_sum'] == 10
+	assert solver['attempted_sum'] == 10
+	assert solver['succeeded_sum'] == 9
+	assert solver['inconsistent_record_count'] == 0
+
+	assert result['raw_record_counts']['solver_intervals'] == 6
+	assert result['deduplicated_record_counts']['solver_intervals'] == 3
+
+	assert len(solver['by_table']) == 1
+
+	table = solver['by_table'][0]
+
+	assert table['table'] == 'cal_1GC_test.G2'
+	assert table['calibration_kind'] == 'gain'
+	assert table['expected'] == 10
+	assert table['attempted'] == 10
+	assert table['succeeded'] == 9
+
+	assert {item['field'] for item in solver['records']} == {
+		'calibrator_a', 'calibrator_b'
+	}
+
+	assert result['task_completion_record_count'] == 2
+
+
+def test_solver_header_without_statistics_is_explicit(tmp_path):
+	"""A missing numerical continuation is not interpreted as zero solves."""
+	text = (
+		'2026-01-01 10:00:00 INFO gaincal::::+ ##### Begin Task: gaincal #####\n'
+		'2026-01-01 10:00:01 INFO gaincal:::: Calibration solve statistics per spw: (expected/attempted/succeeded):\n'
+		'2026-01-01 10:00:01 INFO gaincal:::: ##### End Task: gaincal #####\n'
+	)
+
+	(tmp_path / 'casa-reference.log').write_text(text)
+
+	result = qa.scan_scientific_logs(tmp_path, qa.Budget(30))
+
+	assert result['solver_intervals']['record_count'] == 0
+	assert result['parser_issues']['solver_headers_without_rows'] == 1
+
+
+def test_bandpass_interval_statistics_are_independent(tmp_path):
+	"""Do not merge bandpass interval counts into gaincal per-SPW counts."""
+	text = (
+		'2026-01-01 10:00:00 INFO bandpass::::+ ##### Begin Task: bandpass #####\n'
+		'2026-01-01 10:00:00 INFO bandpass:::: bandpass(vis="test.ms",caltable="/private/cal_1GC_test.B0",field="primary",spw="",\n'
+		'2026-01-01 10:00:01 INFO Calibrater::solve For solint = inf, found 3 solution intervals.\n'
+		'2026-01-01 10:00:02 INFO Calibrater::solve Found good B Jones solutions in 2 solution intervals.\n'
+		'2026-01-01 10:00:02 INFO Filling in flagged solution channels by interpolation.\n'
+		'2026-01-01 10:00:02 INFO Writing solutions to table: /private/cal_1GC_test.B0\n'
+		'2026-01-01 10:00:02 INFO bandpass:::: ##### End Task: bandpass #####\n'
+	)
+
+	(tmp_path / 'casa-reference.log').write_text(text)
+
+	result = qa.scan_scientific_logs(tmp_path, qa.Budget(30))
+
+	assert result['solver_intervals']['record_count'] == 0
+	assert result['bandpass_intervals']['expected_sum'] == 3
+	assert result['bandpass_intervals']['good_sum'] == 2
+
+	assert result['bandpass_good_intervals'][0]['caltable'] == (
+		'cal_1GC_test.B0'
+	)
+
+	assert result['deduplicated_record_counts']['bandpass_interpolation'] == 1
+	assert result['calibration_table_write_record_count'] == 1
+	
+def test_fluxscale_extracts_structured_measurements_without_jy_suffix(tmp_path):
+	"""Parse the actual CASA fluxscale numerical reporting convention."""
+	text = (
+		'2026-01-01 10:00:00 INFO fluxscale::::+ ##### Begin Task: fluxscale #####\n'
+		'2026-01-01 10:00:00 INFO fluxscale:::: fluxscale(vis="test.ms",caltable="/private/cal_1GC_test.G2",fluxtable="/private/cal_1GC_test.flux2",reference="primary",transfer="",\n'
+		'2026-01-01 10:00:01 INFO fluxscale:::: Flux density for secondary in SpW=0 (freq=1.35e+09 Hz) is: 5.25 +/- 0.003 (SNR = 1750, N = 120)\n'
+		'2026-01-01 10:00:01 INFO fluxscale:::: Writing solutions to table: /private/cal_1GC_test.flux2\n'
+		'2026-01-01 10:00:01 INFO fluxscale:::: ##### End Task: fluxscale #####\n'
+	)
+
+	(tmp_path / 'casa-reference.log').write_text(text)
+
+	result = qa.scan_scientific_logs(tmp_path, qa.Budget(30))
+
+	assert result['flux_density_record_count'] == 1
+
+	record = result['flux_density_records'][0]
+
+	assert record['calibrator'] == 'secondary'
+	assert record['reference'] == 'primary'
+	assert record['spw_id'] == 0
+	assert record['frequency_hz'] == 1.35e9
+	assert record['flux_density_jy'] == pytest.approx(5.25)
+	assert record['reported_uncertainty_jy'] == pytest.approx(0.003)
+	assert record['reported_snr'] == 1750
+	assert record['reported_sample_count'] == 120
+	assert record['caltable'] == 'cal_1GC_test.G2'
+	assert record['fluxtable'] == 'cal_1GC_test.flux2'
+	assert record['numerically_consistent'] is True
+
+	assert result['task_completion_record_count'] == 1
+
+
+def test_hyphenated_leap_second_warning_is_recognized(tmp_path):
+	"""Recognize environmental warnings without inferring scientific failure."""
+	(tmp_path / 'casa-reference.log').write_text(
+		'2026-01-01 10:00:00 SEVERE MeasTable::dUTC '
+		'Leap second table TAI_UTC seems out-of-date.\n'
+	)
+
+	result = qa.scan_scientific_logs(tmp_path, qa.Budget(30))
+
+	assert result['environmental_warning_record_count'] == 1
+
+	record = result['environmental_warnings'][0]
+
+	assert record['severity'] == 'SEVERE'
+	assert record['demonstrated_scientific_impact'] is None
+	
+def test_point_frequency_overlaps_finite_channel_width():
+	"""Point selections may intersect a channel without matching its center."""
+	frequencies = np.array([100.0, 110.0, 120.0]) * 1e6
+	widths = np.full(3, 10.0e6)
+
+	center_mask, unsupported = qa.frequency_selection_mask(
+		frequencies, 0, ['*:113MHz']
+	)
+
+	width_mask, _ = qa.frequency_selection_mask(
+		frequencies, 0, ['*:113MHz'],
+		channel_widths=widths
+	)
+
+	assert unsupported == []
+	assert center_mask.tolist() == [False, False, False]
+	assert width_mask.tolist() == [False, True, False]
+
+
+def test_unmapped_warning_prevents_complete_frequency_overlap():
+	"""Do not report persistent-channel overlap from incomplete coordinates."""
+	logs = {
+		'status': 'COMPLETE',
+		'unmapped_warning_records': 1,
+		'warning_context_count': 1,
+		'warning_contexts': [
+			{
+				'field_id': 0,
+				'spw_id': 0,
+				'channel_ranges': [[0, 1]]
+			}
+		]
+	}
+
+	metadata = {
+		'spectral_windows': {
+			0: {
+				'frequencies_hz': np.array([100e6, 110e6]),
+				'widths_hz': np.array([10e6, 10e6])
+			}
+		}
+	}
+
+	config = {
+		'CAL_1GC_BAD_FREQS': ['*:100~110MHz'],
+		'CAL_1GC_BL_FREQS': []
+	}
+
+	assert qa.warning_frequency_overlap(logs, metadata, config) == []
+	
+def test_temporal_phase_statistics_compare_same_antenna_and_field(tmp_path):
+	"""Global phase differences between antennas are not temporal changes."""
+	path = tmp_path / 'cal_1GC_test.G0'
+	factory = FakeTableFactory()
+
+	phases = np.radians([179.0, -179.0, -10.0, -10.0])
+	values = np.exp(1j * phases).reshape(4, 1, 1)
+
+	factory.add(path, {
+		'CPARAM': values,
+		'FLAG': np.zeros(values.shape, dtype=bool),
+		'ANTENNA1': [0, 0, 1, 1],
+		'FIELD_ID': [0, 0, 0, 0],
+		'SPECTRAL_WINDOW_ID': [0, 0, 0, 0],
+		'OBSERVATION_ID': [0, 0, 0, 0],
+		'ANTENNA2': [-1, -1, -1, -1],
+		'TIME': [100.0, 110.0, 100.0, 110.0]
+	}, {
+		'TIME': {
+			'QuantumUnits': ['s'],
+			'MEASINFO': {'type': 'epoch', 'Ref': 'UTC'}
+		}
+	})
+
+	result = qa.measure_calibration_table(path, factory, qa.Budget(30))
+	temporal = result['temporal_stability']
+
+	assert temporal['status'] == 'COMPLETE'
+	assert temporal['series_count'] == 2
+	assert temporal['series_with_comparable_time_samples'] == 2
+
+	assert temporal['metrics']['max_adjacent_phase_change_deg'][
+		'max'
+	] == pytest.approx(2.0)
+
+	assert temporal['metrics']['max_adjacent_amplitude_change'][
+		'max'
+	] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_temporal_delay_statistics_preserve_signed_parameters(tmp_path):
+	"""Time-resolved real parameters must retain their physical signs."""
+	path = tmp_path / 'cal_1GC_test.K0'
+	factory = FakeTableFactory()
+
+	factory.add(path, {
+		'FPARAM': [[[-0.2]], [[0.3]]],
+		'FLAG': [[[False]], [[False]]],
+		'SNR': [[[0.0]], [[0.0]]],
+		'ANTENNA1': [0, 0],
+		'FIELD_ID': [0, 0],
+		'SPECTRAL_WINDOW_ID': [0, 0],
+		'TIME': [100.0, 110.0]
+	}, {
+		'TIME': {'QuantumUnits': ['s']}
+	})
+
+	result = qa.measure_calibration_table(path, factory, qa.Budget(30))
+
+	temporal = result['temporal_stability']
+
+	assert temporal['status'] == 'COMPLETE'
+
+	assert temporal['metrics']['max_adjacent_parameter_change'][
+		'max'
+	] == pytest.approx(0.5)
+
+	assert result['parameter_units'] is None
+
+	assert result['snr']['availability_status'] == 'ALL_ZERO_STORED_VALUES'
+
+	assert result['snr']['value_counts']['zero'] == 2
+	assert result['solutions']['valid_elements'] == 2
+
+
+def test_frequency_resolved_table_does_not_claim_temporal_coverage(tmp_path):
+	"""Do not misinterpret bandpass channel variation as temporal variation."""
+	path = tmp_path / 'cal_1GC_test.B0'
+	factory = FakeTableFactory()
+
+	values = np.ones((2, 4, 2), dtype=np.complex64)
+
+	factory.add(path, {
+		'CPARAM': values,
+		'FLAG': np.zeros(values.shape, dtype=bool),
+		'ANTENNA1': [0, 0],
+		'FIELD_ID': [0, 0],
+		'SPECTRAL_WINDOW_ID': [0, 0],
+		'TIME': [100.0, 110.0]
+	}, {
+		'TIME': {'QuantumUnits': ['s']}
+	})
+
+	result = qa.measure_calibration_table(path, factory, qa.Budget(30))
+
+	assert result['status'] == 'COMPLETE'
+	assert result['solutions']['valid_fraction'] == 1.0
+	assert result['temporal_stability']['status'] == 'UNAVAILABLE'
+	assert result['temporal_stability']['frequency_resolved_rows_omitted'] == 2
+	
+def test_logs_only_mode_does_not_open_scientific_main_tables(
+		monkeypatch, measurement_set):
+	"""Parser validation must not rescan scientific parameter arrays."""
+	ms, factory = measurement_set
+
+	(ms.parent / 'project_info.json').write_text(json.dumps({
+		'working_ms': ms.name,
+		'band': 'L',
+		'target_ms': []
+	}))
+
+	(ms.parent / 'casa-task.log').write_text(
+		'gaincal expected=2 attempted=2 succeeded=2\n'
+	)
+
+	def forbidden_measurement(*args, **kwargs):
+		"""Reject accidental full scientific-array measurements."""
+		raise AssertionError('Full scientific measurement was invoked')
+
+	monkeypatch.setattr(
+		qa, 'measure_measurement_set', forbidden_measurement
+	)
+
+	monkeypatch.setattr(
+		qa, 'measure_calibration_table', forbidden_measurement
+	)
+
+	config = SimpleNamespace(
+		BAND='L',
+		CAL_1GC_BAD_FREQS=[],
+		CAL_1GC_BL_FREQS=[]
+	)
+
+	report = qa.generate_report(
+		ms.parent,
+		configuration=config,
+		table_factory=factory,
+		max_seconds=30,
+		logs_only=True
+	)
+
+	assert report['measurement_mode'] == 'LOGS_ONLY'
+	assert report['status'] == 'PARTIAL'
+
+	assert report['coverage']['measurement_sets_discovered'] == 1
+	assert report['coverage']['measurement_sets_measured'] == 0
+	assert report['coverage']['calibration_tables_measured'] == 0
+
+	assert report['summary']['log_diagnostics']['solver_intervals'][
+		'succeeded_sum'
+	] == 2
+
+	assert not report['diagnostic_errors']
+
+	assert report['observation']['working_ms_spectral_windows'][0][
+		'channel_count'
+	] == 2
+	
+		

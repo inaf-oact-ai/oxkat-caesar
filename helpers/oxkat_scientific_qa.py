@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import time
 
@@ -23,7 +24,7 @@ import numpy as np
 
 
 SCHEMA_VERSION = '1.0'
-DIAGNOSTIC_VERSION = '1.0'
+DIAGNOSTIC_VERSION = '1.1'
 
 # Bound scientific I/O and report generation independently of the size
 # of the original observation.
@@ -38,6 +39,12 @@ MAX_LOG_LINE_BYTES = 65536
 MAX_LOG_RECORDS = 20000
 MAX_PLOTS = 512
 MAX_DETAIL_GROUPS = 256
+
+# Temporal measurements retain only bounded single-channel solution
+# series. Large frequency-resolved bandpass cubes are not retained.
+MAX_TEMPORAL_GROUPS = 4096
+MAX_TEMPORAL_VALUES = 65536
+MAX_TEMPORAL_EXAMPLES = 5
 
 CONFIG_KEYS = (
 	'BAND',
@@ -704,6 +711,308 @@ def _parameter_units(table, column):
 
 	return json_safe(units)
 
+class TemporalCalibrationStats:
+	"""Measure comparable single-channel calibration solution time series.
+
+	A time series is identified by antenna, field, spectral window,
+	observation, secondary antenna and parameter index.
+
+	Adjacent differences are evaluated between successive available
+	solutions, not necessarily consecutive expected solution intervals.
+	"""
+
+	def __init__(self, parameter_column):
+		self.parameter_column = parameter_column
+		self.series = defaultdict(list)
+		self.value_count = 0
+		self.limit_reached = False
+		self.frequency_resolved_rows_omitted = 0
+		self.invalid_coordinate_rows = 0
+		self.missing_metadata = False
+		self.error_count = 0
+		
+	def add(self, table, columns, start, count, values, valid):
+		"""Collect one bounded batch of comparable valid solution values."""
+		if values.shape[1] != 1:
+			self.frequency_resolved_rows_omitted += count
+			return
+
+		required = {
+			'TIME',
+			'ANTENNA1',
+			'FIELD_ID',
+			'SPECTRAL_WINDOW_ID'
+		}
+
+		if not required.issubset(columns):
+			self.missing_metadata = True
+			return
+
+		time_units = table.getcolkeywords('TIME').get('QuantumUnits')
+
+		# Time differences are expressed in seconds only when the
+		# actual table metadata declares seconds.
+		if time_units is None or list(time_units) != ['s']:
+			self.missing_metadata = True
+			return
+
+		if self.limit_reached:
+			return
+
+		times = read_column(table, 'TIME', start, count)
+		antennas = read_column(table, 'ANTENNA1', start, count)
+		fields = read_column(table, 'FIELD_ID', start, count)
+		spws = read_column(table, 'SPECTRAL_WINDOW_ID', start, count)
+
+		observations = (
+			read_column(table, 'OBSERVATION_ID', start, count)
+			if 'OBSERVATION_ID' in columns
+			else np.full(count, -1, dtype=np.int64)
+		)
+
+		secondary_antennas = (
+			read_column(table, 'ANTENNA2', start, count)
+			if 'ANTENNA2' in columns
+			else np.full(count, -1, dtype=np.int64)
+		)
+
+		metadata = (
+			times, antennas, fields, spws,
+			observations, secondary_antennas
+		)
+
+		if any(item.shape != (count,) for item in metadata):
+			self.missing_metadata = True
+			return
+
+		for row in range(count):
+			if not np.isfinite(times[row]):
+				self.invalid_coordinate_rows += 1
+				continue
+
+			for parameter_index in np.flatnonzero(valid[row, 0, :]):
+				key = (
+					int(antennas[row]),
+					int(fields[row]),
+					int(spws[row]),
+					int(observations[row]),
+					int(secondary_antennas[row]),
+					int(parameter_index)
+				)
+
+				if (
+					self.value_count >= MAX_TEMPORAL_VALUES
+					or (
+						key not in self.series
+						and len(self.series) >= MAX_TEMPORAL_GROUPS
+					)
+				):
+					self.limit_reached = True
+					return
+
+				value = values[row, 0, parameter_index].item()
+
+				self.series[key].append((float(times[row]), value))
+				self.value_count += 1
+
+	def result(self):
+		"""Summarize within-series stability and bounded extreme examples."""
+		group_results = []
+		duplicate_time_groups = 0
+		insufficient_groups = 0
+
+		for key, samples in sorted(self.series.items()):
+			ordered = sorted(samples, key=lambda item: item[0])
+
+			times = np.asarray([item[0] for item in ordered], dtype=np.float64)
+			values = np.asarray([item[1] for item in ordered])
+
+			# Multiple solutions at the same coordinate and timestamp
+			# require further scientific disambiguation.
+			if np.unique(times).size != times.size:
+				duplicate_time_groups += 1
+				continue
+
+			if times.size < 2:
+				insufficient_groups += 1
+				continue
+
+			antenna, field, spw, observation, antenna2, parameter = key
+
+			record = {
+				'antenna_id': antenna,
+				'field_id': field,
+				'spw_id': spw,
+				'observation_id': observation if observation >= 0 else None,
+				'secondary_antenna_id': antenna2 if antenna2 >= 0 else None,
+				'parameter_index': parameter,
+				'valid_time_samples': int(times.size),
+				'time_span_seconds': float(times[-1] - times[0]),
+				'max_available_solution_gap_seconds': float(np.max(np.diff(times)))
+			}
+
+			if self.parameter_column == 'CPARAM':
+				amplitude = np.abs(values)
+
+				phase = CircularStats()
+				phase.add(np.angle(values[amplitude > 0]))
+
+				# Phase differences are defined only when both
+				# adjacent available complex solutions are nonzero.
+				phase_valid = (amplitude[1:] > 0) & (amplitude[:-1] > 0)
+
+				phase_steps = np.degrees(
+					np.angle(values[1:][phase_valid])
+					- np.angle(values[:-1][phase_valid])
+				)
+
+				phase_steps = np.abs((phase_steps + 180.0) % 360.0 - 180.0)
+
+				record.update({
+					'amplitude_stddev': float(np.std(amplitude)),
+					'max_adjacent_amplitude_change': float(np.max(np.abs(np.diff(amplitude)))),
+					'phase_circular_stddev_deg': phase.result()['circular_stddev_deg'],
+					'max_adjacent_phase_change_deg': (
+						float(np.max(phase_steps)) if phase_steps.size else None
+					),
+					'valid_phase_step_count': int(phase_steps.size)
+				})
+
+			else:
+				record.update({
+					'parameter_stddev': float(np.std(values)),
+					'max_adjacent_parameter_change': float(np.max(np.abs(np.diff(values))))
+				})
+
+			group_results.append(record)
+
+		if self.parameter_column == 'CPARAM':
+			metric_names = (
+				'amplitude_stddev',
+				'max_adjacent_amplitude_change',
+				'phase_circular_stddev_deg',
+				'max_adjacent_phase_change_deg'
+			)
+
+		else:
+			metric_names = (
+				'parameter_stddev',
+				'max_adjacent_parameter_change'
+			)
+
+		metrics = {}
+		examples = {}
+
+		for name in metric_names:
+			stats = RunningStats()
+
+			available = [
+				record for record in group_results
+				if record.get(name) is not None
+				and math.isfinite(record[name])
+			]
+
+			stats.add([record[name] for record in available])
+			metrics[name] = stats.result()
+
+			# Preserve a bounded number of groups with the largest
+			# observed changes for each distinct scientific metric.
+			ordered = sorted(
+				available,
+				key=lambda record: record[name],
+				reverse=True
+			)
+
+			examples[name] = ordered[:MAX_TEMPORAL_EXAMPLES]
+
+		if not self.series:
+			status = 'UNAVAILABLE'
+
+		elif (
+			self.limit_reached
+			or self.missing_metadata
+			or self.invalid_coordinate_rows
+			or self.frequency_resolved_rows_omitted
+			or duplicate_time_groups
+			or self.error_count			
+		):
+			status = 'PARTIAL'
+
+		elif not group_results:
+			status = 'INSUFFICIENT_TIME_SAMPLES'
+
+		else:
+			status = 'COMPLETE'
+
+		return {
+			'status': status,
+			'method': 'Comparable single-parameter-channel solution series',
+			'stored_valid_time_samples': self.value_count,
+			'series_count': len(self.series),
+			'series_with_comparable_time_samples': len(group_results),
+			'series_with_insufficient_time_samples': insufficient_groups,
+			'series_with_duplicate_times_omitted': duplicate_time_groups,
+			'frequency_resolved_rows_omitted': self.frequency_resolved_rows_omitted,
+			'invalid_coordinate_rows': self.invalid_coordinate_rows,
+			'missing_coordinate_metadata': self.missing_metadata,
+			'diagnostic_error_count': self.error_count,			
+			'resource_limit_reached': self.limit_reached,
+			'metrics': metrics,
+			'largest_observed_changes': examples
+		}
+		
+def calibration_table_metadata(table, parameter_column):
+	"""Read scientific table declarations without exposing internal paths.
+
+	Declared units are retained as provided. Missing parameter units
+	are not silently reconstructed from the calibration filename.
+	"""
+	metadata = {
+		'parameter_column': parameter_column,
+		'parameter_units': _parameter_units(table, parameter_column),
+		'parameter_units_source': 'UNAVAILABLE',
+		'parameter_axis_order': ['parameter_channel', 'parameter_index']
+	}
+
+	if metadata['parameter_units'] is not None:
+		metadata['parameter_units_source'] = 'COLUMN_METADATA'
+
+	# Some synthetic or older table implementations do not expose
+	# all table metadata methods.
+	if hasattr(table, 'info'):
+		info = table.info()
+
+		metadata['table_type'] = info.get('type')
+		metadata['table_subtype'] = info.get('subType')
+
+	if hasattr(table, 'keywordnames') and hasattr(table, 'getkeyword'):
+		keywords = set(table.keywordnames())
+
+		for key, output_name in (
+			('VisCal', 'viscal'),
+			('ParType', 'parameter_type'),
+			('PolBasis', 'polarization_basis'),
+			('CASA_Version', 'casa_version')
+		):
+			if key in keywords:
+				metadata[output_name] = json_safe(table.getkeyword(key))
+
+	columns = set(table.colnames())
+
+	if 'TIME' in columns:
+		keywords = table.getcolkeywords('TIME')
+		measinfo = keywords.get('MEASINFO', {})
+
+		metadata['time_coordinates'] = {
+			'units': json_safe(keywords.get('QuantumUnits')),
+			'reference': measinfo.get('Ref'),
+			'measure_type': measinfo.get('type')
+		}
+
+	if 'INTERVAL' in columns:
+		metadata['interval_units'] = _parameter_units(table, 'INTERVAL')
+
+	return metadata
 
 def measure_calibration_table(path, table_factory, budget):
 	"""Measure one CASA calibration table without modifying its contents.
@@ -724,6 +1033,10 @@ def measure_calibration_table(path, table_factory, budget):
 	phases = CircularStats()
 	snr_stats = RunningStats()
 
+	# SNR is a solver-populated column, not necessarily an independently
+	# measured physical signal-to-noise ratio for every calibration type.
+	snr_counts = Counter()
+
 	by_antenna = defaultdict(lambda: [0, 0])
 	by_field = defaultdict(lambda: [0, 0])
 	by_spw = defaultdict(lambda: [0, 0])
@@ -743,9 +1056,12 @@ def measure_calibration_table(path, table_factory, budget):
 			raise ValueError('Unsupported calibration parameter or FLAG columns')
 
 		column = parameter_columns[0]
+		
+		temporal = TemporalCalibrationStats(column)		
 
+		result['table_metadata'] = calibration_table_metadata(table, column)
 		result['parameter_column'] = column
-		result['parameter_units'] = _parameter_units(table, column)
+		result['parameter_units'] = result['table_metadata']['parameter_units']
 		result['snr_column_available'] = 'SNR' in columns
 
 		rows = int(table.nrows())
@@ -842,8 +1158,12 @@ def measure_calibration_table(path, table_factory, budget):
 						good = values[valid]
 
 						if column == 'CPARAM':
-							parameters.add(np.abs(good))
-							phases.add(np.angle(good))
+							amplitudes = np.abs(good)
+							parameters.add(amplitudes)
+
+							# A finite zero-amplitude complex parameter
+							# has no physically defined phase.
+							phases.add(np.angle(good[amplitudes > 0]))
 						else:
 							parameters.add(good)
 
@@ -853,7 +1173,16 @@ def measure_calibration_table(path, table_factory, budget):
 							if snr.shape != values.shape:
 								raise ValueError('Unexpected calibration SNR array shape')
 
-							snr_stats.add(snr[valid])
+							stored_snr = snr[valid]
+							finite_snr = np.isfinite(stored_snr)
+
+							snr_counts['associated_valid_parameters'] += int(stored_snr.size)
+							snr_counts['positive'] += int(np.count_nonzero(finite_snr & (stored_snr > 0)))
+							snr_counts['zero'] += int(np.count_nonzero(finite_snr & (stored_snr == 0)))
+							snr_counts['negative'] += int(np.count_nonzero(finite_snr & (stored_snr < 0)))
+							snr_counts['nonfinite'] += int(np.count_nonzero(~finite_snr))
+
+							snr_stats.add(stored_snr)
 
 						per_row_total = np.full(count, nchan * nparam, dtype=np.int64)
 
@@ -884,6 +1213,24 @@ def measure_calibration_table(path, table_factory, budget):
 
 						group_processed += count
 						processed += count
+						
+						# Reuse parameter and validity arrays that have
+						# already been read by the core QA measurements.
+						try:
+							temporal.add(
+								selected,
+								columns,
+								group_processed - count,
+								count,
+								values,
+								valid
+							)
+
+						except Exception:
+							# Preserve successful core calibration
+							# measurements if optional temporal metadata
+							# cannot be interpreted.
+							temporal.error_count += 1					
 
 					# Parameter-channel indices are calibration-table
 					# coordinates, not necessarily original MS channels.
@@ -935,6 +1282,40 @@ def measure_calibration_table(path, table_factory, budget):
 	if result['snr_column_available']:
 		result['snr'] = snr_stats.result()
 
+		associated = snr_counts['associated_valid_parameters']
+		positive = snr_counts['positive']
+		zero = snr_counts['zero']
+
+		if not associated:
+			status = 'NO_ASSOCIATED_VALID_PARAMETERS'
+
+		elif zero == associated:
+			status = 'ALL_ZERO_STORED_VALUES'
+
+		elif positive == associated:
+			status = 'ALL_POSITIVE_FINITE_VALUES'
+
+		elif positive:
+			status = 'MIXED_STORED_VALUES'
+
+		else:
+			status = 'NO_POSITIVE_FINITE_VALUES'
+
+		result['snr']['availability_status'] = status
+
+		result['snr']['value_counts'] = {
+			'name': 'Stored SNR values associated with valid calibration parameters',
+			'associated_valid_parameters': associated,
+			'positive': positive,
+			'zero': zero,
+			'negative': snr_counts['negative'],
+			'nonfinite': snr_counts['nonfinite']
+		}
+
+		result['snr']['interpretation'] = (
+			'Stored solver metadata; zero values alone do not establish failed calibration'
+		)
+
 	# Rename flagging-oriented group fields to accurately express
 	# calibration validity rather than only explicit FLAG values.
 	for name, groups in (
@@ -954,6 +1335,16 @@ def measure_calibration_table(path, table_factory, budget):
 			group.pop('flagged_fraction')
 
 		result[name] = summary
+
+	result['temporal_stability'] = temporal.result()
+
+	# Temporal diagnostics cannot claim complete table coverage when
+	# the parent calibration measurement was itself interrupted.
+	if (
+		processed != result['rows_total']
+		and result['temporal_stability']['status'] == 'COMPLETE'
+	):
+		result['temporal_stability']['status'] = 'PARTIAL'
 
 	if processed != result['rows_total']:
 		result['status'] = 'PARTIAL'
@@ -988,16 +1379,32 @@ _GOOD_BANDPASS_PATTERN = re.compile(
 	re.IGNORECASE
 )
 
-def frequency_selection_mask(frequencies, spw_id, expressions):
-	"""Evaluate supported CASA frequency selections at channel centers.
+def frequency_selection_mask(frequencies, spw_id, expressions, channel_widths=None):
+	"""Evaluate supported CASA frequency selections geometrically.
 
-	This is an approximate geometric interpretation, not the CASA
-	selection engine. Baseline constraints must be handled separately.
+	Without channel_widths, evaluate channel centers.
+
+	With channel_widths, evaluate intersection between the selected
+	frequency interval and the finite channel extent.
+
+	Neither mode reproduces the complete CASA selection engine.
 	"""
 	frequencies = np.asarray(frequencies, dtype=np.float64)
 
 	mask = np.zeros(frequencies.shape, dtype=bool)
 	unsupported = []
+
+	if channel_widths is not None:
+		widths = np.abs(np.asarray(channel_widths, dtype=np.float64))
+
+		if widths.shape != frequencies.shape:
+			raise ValueError('Frequency and channel-width shapes differ')
+
+		lower_edges = frequencies - widths / 2.0
+		upper_edges = frequencies + widths / 2.0
+
+	else:
+		lower_edges = upper_edges = frequencies
 
 	multipliers = {
 		'hz': 1.0,
@@ -1039,120 +1446,170 @@ def frequency_selection_mask(frequencies, spw_id, expressions):
 			if parts['high'] is not None else low
 		)
 
+		if not math.isfinite(low) or not math.isfinite(high):
+			unsupported.append(expression)
+			continue
+
 		if high < low:
 			low, high = high, low
 
-		mask |= (frequencies >= low) & (frequencies <= high)
+		# A point selection can intersect a finite channel even when
+		# it does not coincide exactly with the channel center.
+		mask |= (upper_edges >= low) & (lower_edges <= high)
 
 	return mask, unsupported
 
 
 def warning_frequency_overlap(logs, metadata, configuration):
-	"""Associate mapped warning channels with actual working-MS frequencies.
+	"""Associate complete warning contexts with actual MS spectral coordinates.
 
-	Persistent channels are defined relative to all observed warning
-	contexts for the same field and spectral window.
+	Persistence is evaluated across observed warning contexts for
+	each field and spectral window, not across all attempted solves.
 
-	This does not identify failed individual antenna solutions or
-	reconstruct the exact operation-to-warning mapping.
+	Baseline-dependent frequency selections remain conditional.
 	"""
-	
-	# Persistent-channel conclusions require all recognized contexts.
-	# Do not silently calculate them from a truncated context inventory.
-	if logs.get('warning_context_count', 0) != len(logs.get('warning_contexts', [])):
-		return []
-
 	if logs.get('status') != 'COMPLETE':
 		return []
 
-	if 'CAL_1GC_BAD_FREQS' not in configuration or 'CAL_1GC_BL_FREQS' not in configuration:
+	if logs.get('unmapped_warning_records', 0):
 		return []
-			
-	groups = defaultdict(list)
 
-	for context in logs.get('warning_contexts', []):
+	context_records = logs.get('warning_contexts', [])
+
+	if logs.get('warning_context_count', 0) != len(context_records):
+		return []
+
+	required_settings = ('CAL_1GC_BAD_FREQS', 'CAL_1GC_BL_FREQS')
+
+	if any(name not in configuration for name in required_settings):
+		return []
+
+	groups = defaultdict(list)
+	invalid_coordinates = defaultdict(int)
+
+	for context in context_records:
+		key = (context['field_id'], context['spw_id'])
 		spectral = metadata['spectral_windows'].get(context['spw_id'])
 
 		if spectral is None:
-			continue
+			# An incomplete coordinate mapping invalidates the complete
+			# warning-frequency comparison.
+			return []
 
 		nchan = int(spectral['frequencies_hz'].size)
 		channels = set()
 
-		# Limit range expansion to actual scientific channel coordinates.
-		# Out-of-range warning records must not produce arbitrary allocations.
 		for first, last in context['channel_ranges']:
 			start = max(0, first)
 			stop = min(nchan, last + 1)
 
+			original_count = max(0, last - first + 1)
+			retained_count = max(0, stop - start)
+
+			invalid_coordinates[key] += original_count - retained_count
+
 			if start < stop:
 				channels.update(range(start, stop))
 
-		groups[(context['field_id'], context['spw_id'])].append(channels)
+		groups[key].append(channels)
 
 	results = []
 
 	for (field_id, spw_id), contexts in sorted(groups.items()):
-		spectral = metadata['spectral_windows'].get(spw_id)
-
-		if spectral is None:
-			continue
+		spectral = metadata['spectral_windows'][spw_id]
 
 		frequencies = spectral['frequencies_hz']
+		widths = spectral['widths_hz']
 		nchan = int(frequencies.size)
 
 		affected = set.union(*contexts)
 		persistent = set.intersection(*contexts)
 
-		valid_channels = {
-			channel for channel in persistent
-			if 0 <= channel < nchan
-		}
-
 		unconditional, unsupported_bad = frequency_selection_mask(
 			frequencies,
 			spw_id,
-			configuration.get('CAL_1GC_BAD_FREQS', [])
+			configuration['CAL_1GC_BAD_FREQS']
 		)
 
 		conditional, unsupported_conditional = frequency_selection_mask(
 			frequencies,
 			spw_id,
-			configuration.get('CAL_1GC_BL_FREQS', [])
+			configuration['CAL_1GC_BL_FREQS']
+		)
+
+		unconditional_width, _ = frequency_selection_mask(
+			frequencies,
+			spw_id,
+			configuration['CAL_1GC_BAD_FREQS'],
+			channel_widths=widths
+		)
+
+		conditional_width, _ = frequency_selection_mask(
+			frequencies,
+			spw_id,
+			configuration['CAL_1GC_BL_FREQS'],
+			channel_widths=widths
 		)
 
 		unconditional_indices = set(np.flatnonzero(unconditional))
 		conditional_indices = set(np.flatnonzero(conditional))
 
-		overlap_bad = valid_channels & unconditional_indices
+		overlap_bad = persistent & unconditional_indices
+
 		overlap_conditional_only = (
-			valid_channels & conditional_indices
+			persistent & conditional_indices
 		) - unconditional_indices
 
 		overlap = overlap_bad | overlap_conditional_only
+
+		width_overlap_bad = persistent & set(np.flatnonzero(unconditional_width))
+
+		width_overlap_conditional_only = (
+			persistent & set(np.flatnonzero(conditional_width))
+		) - width_overlap_bad
+
+		width_overlap = width_overlap_bad | width_overlap_conditional_only
+
+		selection_complete = (
+			not unsupported_bad
+			and not unsupported_conditional
+			and not invalid_coordinates[(field_id, spw_id)]
+		)
 
 		results.append({
 			'field_id': field_id,
 			'spw_id': spw_id,
 			'warning_context_count': len(contexts),
-			'channel_coordinate_scope': 'Valid working-MS channel indices only',			
 			'channel_count': nchan,
 			'channels_mentioned_in_any_context': len(affected),
 			'persistent_warning_channel_count': len(persistent),
 			'persistent_warning_channel_ranges': channel_ranges(persistent),
+			'invalid_channel_coordinate_count': invalid_coordinates[(field_id, spw_id)],
+			'selection_coverage_complete': selection_complete,
+			'configured_unconditional_channel_center_count': len(unconditional_indices),
 			'overlap_unconditional_channel_centers': len(overlap_bad),
 			'overlap_conditional_only_channel_centers': len(overlap_conditional_only),
-			'outside_supported_selections': len(valid_channels - overlap),
+			'outside_supported_selections': len(persistent - overlap),
 			'overlap_fraction_of_mapped_persistent_channels': fraction(
-				len(overlap), len(valid_channels)
+				len(overlap), len(persistent)
 			),
+			'finite_channel_width_overlap': {
+				'unconditional': len(width_overlap_bad),
+				'conditional_only': len(width_overlap_conditional_only),
+				'total': len(width_overlap),
+				'fraction': fraction(len(width_overlap), len(persistent))
+			},
 			'unsupported_unconditional_selections': unsupported_bad,
 			'unsupported_conditional_selections': unsupported_conditional,
 			'conditional_uvrange': configuration.get('CAL_1GC_BL_FLAG_UVRANGE'),
-			'method': 'Approximate channel-center overlap; not exact CASA selection'
+			'method': (
+				'Approximate channel-center and finite-channel-width '
+				'overlap; not exact CASA selection'
+			)
 		})
 
 	return results
+	
 
 
 def diagnostic_plot_inventory(results):
@@ -1222,15 +1679,70 @@ _COORDINATE_PATTERNS = {
 	'data_time': re.compile(r'\b\d{4}/\d{2}/\d{2}/\d{2}:\d{2}:\d{2}(?:\.\d+)?\b')
 }
 
+# CASA fluxscale reports flux densities in Jy and their associated
+# statistical uncertainties, even when the log omits the Jy suffix.
+_NUMBER_PATTERN = r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?'
+
 _FLUX_PATTERN = re.compile(
-	r'\bFlux density for\b.*?(?:\bJy\b|Jansky)',
+	r'\bFlux density for\s+(?P<field>.+?)\s+in\s+SpW\s*=\s*(?P<spw>\d+)'
+	r'\s*\(\s*freq\s*=\s*(?P<frequency>' + _NUMBER_PATTERN + r')\s*Hz\s*\)'
+	r'\s*is:\s*(?P<flux>' + _NUMBER_PATTERN + r')'
+	r'\s*\+/-\s*(?P<error>' + _NUMBER_PATTERN + r')'
+	r'\s*(?:Jy\s*)?'
+	r'\(\s*SNR\s*=\s*(?P<snr>' + _NUMBER_PATTERN + r')'
+	r'\s*,\s*N\s*=\s*(?P<count>\d+)\s*\)',
 	re.IGNORECASE
 )
 
 _LEAP_PATTERN = re.compile(
-	r'leap.second.*?(?:out of date|outdated|expired|not up.to.date)',
+	r'leap[\s-]+second.*?(?:out[\s-]+of[\s-]+date|outdated|expired|not[\s-]+up[\s-]+to[\s-]+date)',
 	re.IGNORECASE
 )
+
+# CASA task boundaries are used to associate scientific diagnostics
+# with the actual operation, including repeated solves of one table.
+_TASK_BEGIN_PATTERN = re.compile(
+	r'Begin Task:\s*([A-Za-z0-9_]+)',
+	re.IGNORECASE
+)
+
+_TASK_END_PATTERN = re.compile(
+	r'End Task:\s*([A-Za-z0-9_]+)',
+	re.IGNORECASE
+)
+
+_CASA_TIMESTAMP_PATTERN = re.compile(
+	r'^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?'
+)
+
+_SOLVER_HEADER_PATTERN = re.compile(
+	r'Calibration solve statistics per spw:.*?expected\s*/\s*attempted\s*/\s*succeeded',
+	re.IGNORECASE
+)
+
+_SOLVER_SPW_PATTERN = re.compile(
+	r'\bSpw\s+(?P<spw>\d+)\s*:\s*'
+	r'(?P<expected>\d+)\s*/\s*(?P<attempted>\d+)\s*/\s*(?P<succeeded>\d+)\b',
+	re.IGNORECASE
+)
+
+_GOOD_JONES_PATTERN = re.compile(
+	r'Found good\s+(?P<jones>[A-Za-z0-9]+)\s+Jones solutions in\s+'
+	r'(?P<intervals>\d+)\s+solution intervals?',
+	re.IGNORECASE
+)
+
+_TABLE_WRITE_PATTERN = re.compile(
+	r'Writing solutions to table:\s*(?P<path>.+?)\s*$',
+	re.IGNORECASE
+)
+
+_TASK_ARGUMENT_PATTERN = re.compile(
+	r'\b(?P<name>caltable|fluxtable|field|spw|reference)\s*=\s*'
+	r'(?:"(?P<double>[^"]*)"|\'(?P<single>[^\']*)\')'
+)
+
+_RECOGNIZED_CASA_TASKS = {'gaincal', 'bandpass', 'fluxscale'}
 
 _FREQUENCY_RANGE_PATTERN = re.compile(
 	r'^(?P<spw>\*|\d+):'
@@ -1285,19 +1797,381 @@ def _portable_log_excerpt(line):
 	return line[:768]
 
 
+class CasaLogRecordParser:
+	"""Reconstruct scientific records from CASA and OXKAT execution logs.
+
+	Parser state belongs to one source file only. It must never cross
+	file boundaries.
+
+	Task associations are derived from explicit CASA task boundaries
+	and arguments. Scientific coordinates are attached to multiline
+	warnings before mirrored-log deduplication.
+	"""
+
+	def __init__(self):
+		self.task = None
+		self.pending_warning = None
+		self.pending_solver_header = False
+		self.solver_header_rows = 0
+		self.issues = Counter()
+
+	def _task_context(self):
+		"""Return a detached snapshot of the current scientific operation."""
+		return dict(self.task) if self.task is not None else {}
+
+	def _record(self, kind, text, details=None):
+		"""Create one normalized logical diagnostic record."""
+		payload = self._task_context()
+
+		if details:
+			payload.update(details)
+
+		return kind, text, payload
+
+	def _coordinates(self, text):
+		"""Extract complete scientific warning coordinates when available."""
+		coordinates = {}
+
+		for name, pattern in _COORDINATE_PATTERNS.items():
+			match = pattern.search(text)
+
+			if match:
+				coordinates[name] = (
+					match.group(0) if name == 'data_time'
+					else int(match.group(1))
+				)
+
+		return coordinates
+
+	def _warning_record(self, text):
+		"""Produce a warning with its actual coordinate context."""
+		coordinates = self._coordinates(text)
+
+		# Coordinate-complete warning records can be mirrored into logs
+		# that do not contain the same task boundary information.
+		# Do not invent an exact operation association or let an absent
+		# association prevent warning deduplication.
+		return (
+			'insufficient_unflagged_antennas',
+			text,
+			{'coordinates': coordinates}
+		)
+
+	def _close_solver_header(self):
+		"""Account for a solver statistics header without numerical rows."""
+		if self.pending_solver_header and not self.solver_header_rows:
+			self.issues['solver_headers_without_rows'] += 1
+
+		self.pending_solver_header = False
+		self.solver_header_rows = 0
+
+	def _close_task(self, completed, text):
+		"""Close a recognized task without assuming scientific success."""
+		if self.task is None:
+			return None
+
+		self._close_solver_header()
+
+		kind = 'task_completion' if completed else 'task_incomplete'
+
+		record = self._record(
+			kind,
+			text,
+			{'task_end_observed': completed}
+		)
+
+		if not completed:
+			self.issues['incomplete_tasks'] += 1
+
+		self.task = None
+
+		return record
+
+	def feed(self, text):
+		"""Consume one normalized physical line and emit logical records."""
+		output = []
+
+		# Complete the pending warning only with an immediate coordinate
+		# continuation. Do not attach coordinates from unrelated tasks.
+		if self.pending_warning is not None:
+			coordinates = self._coordinates(text)
+
+			is_continuation = (
+				set(coordinates) == set(_COORDINATE_PATTERNS)
+				and re.search(r'\(\s*time\s*=', text, re.IGNORECASE)
+				and not _WARNING_PATTERN.search(text)
+			)
+
+			if is_continuation:
+				combined = self.pending_warning + ' ' + text
+				output.append(self._warning_record(combined))
+				self.pending_warning = None
+
+				return output
+
+			output.append(self._warning_record(self.pending_warning))
+			self.pending_warning = None
+
+		# The beginning of any CASA task invalidates the previous task
+		# context, including a task whose end marker was absent.
+		begin = _TASK_BEGIN_PATTERN.search(text)
+
+		if begin:
+			previous = self._close_task(False, 'Missing task end before new task')
+
+			if previous is not None:
+				output.append(previous)
+
+			name = begin.group(1).lower()
+
+			if name in _RECOGNIZED_CASA_TASKS:
+				timestamp = _CASA_TIMESTAMP_PATTERN.match(text)
+
+				self.task = {
+					'task': name,
+					'task_started_at': timestamp.group(0) if timestamp else None
+				}
+
+			return output
+
+		end = _TASK_END_PATTERN.search(text)
+
+		if end:
+			if self.task is not None:
+				completed = end.group(1).lower() == self.task['task']
+
+				record = self._close_task(completed, text)
+
+				if record is not None:
+					output.append(record)
+
+			return output
+
+		# Capture portable table and field identities from the actual
+		# task invocation, not from assumptions about execution order.
+		is_task_invocation = (
+			self.task is not None
+			and (
+				re.search(
+					r'\b' + re.escape(self.task['task']) + r'\s*\(',
+					text
+				)
+				or re.search(
+					r'\b' + re.escape(self.task['task']) + r'::::\+',
+					text
+				)
+			)
+		)
+
+		if is_task_invocation:
+			for match in _TASK_ARGUMENT_PATTERN.finditer(text):
+				name = match.group('name')
+				value = match.group('double')
+
+				if value is None:
+					value = match.group('single')
+
+				if name in ('caltable', 'fluxtable'):
+					value = Path(value).name
+
+				self.task[name] = value
+
+		# CASA writes a statistics header followed by one or more
+		# spectral-window rows. Parse those rows in the current task.
+		if _SOLVER_HEADER_PATTERN.search(text):
+			self._close_solver_header()
+			self.pending_solver_header = True
+
+			return output
+
+		if self.pending_solver_header:
+			match = _SOLVER_SPW_PATTERN.search(text)
+
+			if match:
+				expected = int(match.group('expected'))
+				attempted = int(match.group('attempted'))
+				succeeded = int(match.group('succeeded'))
+
+				output.append(self._record(
+					'solver_intervals',
+					text,
+					{
+						'spw_id': int(match.group('spw')),
+						'expected': expected,
+						'attempted': attempted,
+						'succeeded': succeeded,
+						'counts_consistent': 0 <= succeeded <= attempted <= expected
+					}
+				))
+
+				self.solver_header_rows += 1
+
+				return output
+
+			# A non-statistics line terminates the current block.
+			self._close_solver_header()
+
+		# Support both complete single-line warnings and the actual
+		# two-line warning format used by the deployed CASA version.
+		if _WARNING_PATTERN.search(text):
+			coordinates = self._coordinates(text)
+
+			if set(coordinates) == set(_COORDINATE_PATTERNS):
+				output.append(self._warning_record(text))
+
+			else:
+				self.pending_warning = text
+
+			return output
+
+		match = _INTERVAL_PATTERN.search(text)
+
+		if match:
+			output.append(self._record(
+				'expected_solution_intervals',
+				text,
+				{'intervals': int(match.group(1))}
+			))
+
+			return output
+
+		match = _GOOD_JONES_PATTERN.search(text)
+
+		if match:
+			jones = match.group('jones').upper()
+
+			kind = (
+				'bandpass_good_intervals'
+				if jones == 'B' else 'gain_delay_good_intervals'
+			)
+
+			output.append(self._record(
+				kind,
+				text,
+				{
+					'jones_type': jones,
+					'good_intervals': int(match.group('intervals'))
+				}
+			))
+
+			return output
+
+		match = _TABLE_WRITE_PATTERN.search(text)
+
+		if match:
+			output.append(self._record(
+				'calibration_table_write',
+				text,
+				{'written_table': Path(match.group('path')).name}
+			))
+
+			return output
+
+		match = _FLUX_PATTERN.search(text)
+
+		if match:
+			values = {
+				'calibrator': match.group('field').strip(),
+				'spw_id': int(match.group('spw')),
+				'frequency_hz': float(match.group('frequency')),
+				'flux_density_jy': float(match.group('flux')),
+				'reported_uncertainty_jy': float(match.group('error')),
+				'reported_snr': float(match.group('snr')),
+				'reported_sample_count': int(match.group('count'))
+			}
+
+			values['numerically_consistent'] = (
+				all(math.isfinite(values[name]) for name in (
+					'frequency_hz',
+					'flux_density_jy',
+					'reported_uncertainty_jy',
+					'reported_snr'
+				))
+				and values['frequency_hz'] > 0
+				and values['reported_uncertainty_jy'] >= 0
+				and values['reported_sample_count'] >= 0
+			)
+
+			output.append(self._record('flux_density', text, values))
+
+			return output
+
+		# Preserve support for the simpler single-line scientific
+		# formats recognized by the original implementation.
+		kind = classify_log_record(text)
+
+		if kind == 'solver_intervals':
+			match = (
+				_SOLVER_TRIPLE_PATTERN.search(text)
+				or _SOLVER_SLASH_PATTERN.search(text)
+			)
+
+			expected, attempted, succeeded = map(int, match.groups())
+
+			output.append(self._record(
+				kind,
+				text,
+				{
+					'expected': expected,
+					'attempted': attempted,
+					'succeeded': succeeded,
+					'counts_consistent': 0 <= succeeded <= attempted <= expected
+				}
+			))
+
+		elif kind == 'reported_flagging_percentage':
+			percentage = float(_FLAG_PERCENT_PATTERN.search(text).group(1))
+
+			output.append(self._record(
+				kind,
+				text,
+				{'reported_percentage': percentage}
+			))
+
+		elif kind == 'leap_second_warning':
+			output.append(self._record(
+				kind,
+				text,
+				{
+					'severity': 'SEVERE' if re.search(r'\bSEVERE\b', text) else None,
+					'demonstrated_scientific_impact': None
+				}
+			))
+
+		elif kind == 'bandpass_interpolation':
+			output.append(self._record(kind, text))
+
+		return output
+
+	def finish(self):
+		"""Flush incomplete logical records at the end of one source file."""
+		output = []
+
+		if self.pending_warning is not None:
+			output.append(self._warning_record(self.pending_warning))
+			self.pending_warning = None
+
+		self._close_solver_header()
+
+		record = self._close_task(False, 'End of log before task end')
+
+		if record is not None:
+			output.append(record)
+
+		return output
+
 def scan_scientific_logs(results, budget):
-	"""Collect bounded scientific log records with source-aware deduplication.
+	"""Collect bounded, task-aware scientific diagnostics from execution logs.
 
-	The maximum multiplicity of identical records across log files is
-	used as a conservative mirrored-log deduplication estimate.
+	Deduplication uses complete logical records and their scientific
+	context. Identical mirrored records retain their maximum within-file
+	multiplicity rather than being counted once per source file.
 
-	Repeated identical records within the same source remain counted.
-	No warning occurrence count is interpreted as a failed-solution ratio.
+	Log-reading coverage and scientific parser coverage are reported
+	separately.
 	"""
 	results = Path(results)
 
-	# Prioritize the CASA task logs and the aggregate reference
-	# calibration logs, while retaining deterministic ordering.
 	paths = sorted(
 		(
 			path for path in results.glob('*.log')
@@ -1312,9 +2186,29 @@ def scan_scientific_logs(results, budget):
 	records = defaultdict(Counter)
 	file_coverage = []
 	raw_counts = Counter()
+	parser_issues = Counter()
+
 	inspected_bytes = 0
-	stored_record_count = 0
-	status = 'COMPLETE'
+	status = 'COMPLETE' if paths else 'UNAVAILABLE'
+
+	def add_record(record, source):
+		"""Retain one normalized logical record under the shared limit."""
+		kind, text, details = record
+
+		context = json.dumps(
+			json_safe(details),
+			sort_keys=True,
+			separators=(',', ':'),
+			allow_nan=False
+		)
+
+		key = (kind, text, context)
+
+		if key not in records and len(records) >= MAX_LOG_RECORDS:
+			raise QALimitError('Scientific log record budget exhausted')
+
+		records[key][source] += 1
+		raw_counts[kind] += 1
 
 	try:
 		for path in paths[:MAX_LOG_FILES]:
@@ -1322,149 +2216,101 @@ def scan_scientific_logs(results, budget):
 
 			size = path.stat().st_size
 			consumed = 0
+			parser = CasaLogRecordParser()
 
-			with path.open('rb') as stream:
-				while True:
-					budget.check()
+			try:
+				with path.open('rb') as stream:
+					while consumed < size:
+						budget.check()
 
-					remaining = MAX_LOG_BYTES - inspected_bytes
+						remaining = MAX_LOG_BYTES - inspected_bytes
 
-					if remaining <= 0:
-						raise QALimitError('Scientific log byte budget exhausted')
+						if remaining <= 0:
+							raise QALimitError('Scientific log byte budget exhausted')
 
-					line = stream.readline(min(MAX_LOG_LINE_BYTES + 1, remaining))
+						line = stream.readline(
+							min(MAX_LOG_LINE_BYTES + 1, remaining)
+						)
 
-					if not line:
-						break
+						if not line:
+							break
 
-					consumed += len(line)
-					inspected_bytes += len(line)
+						consumed += len(line)
+						inspected_bytes += len(line)
 
-					if len(line) > MAX_LOG_LINE_BYTES:
-						raise QALimitError('Scientific log line exceeds limit')
+						if len(line) > MAX_LOG_LINE_BYTES:
+							raise QALimitError('Scientific log line exceeds limit')
 
-					# Do not interpret an incomplete line caused by a
-					# bounded read as a complete scientific diagnostic.
-					if not line.endswith(b'\n') and consumed < size:
-						raise QALimitError('Incomplete bounded scientific log record')
+						if not line.endswith(b'\n') and consumed < size:
+							raise QALimitError('Incomplete bounded scientific log record')
 
-					text = normalize_log_record(
-						line.decode('utf-8', errors='replace')
-					)
+						text = normalize_log_record(
+							line.decode('utf-8', errors='replace')
+						)
 
-					kind = classify_log_record(text)
+						for record in parser.feed(text):
+							add_record(record, path.name)
 
-					if kind is None:
-						continue
+				for record in parser.finish():
+					add_record(record, path.name)
 
-					raw_counts[kind] += 1
-					key = (kind, text)
+			finally:
+				parser_issues.update(parser.issues)
 
-					if key not in records:
-						if stored_record_count >= MAX_LOG_RECORDS:
-							raise QALimitError('Scientific log record budget exhausted')
-
-						stored_record_count += 1
-
-					records[key][path.name] += 1
-
-			file_coverage.append({
-				'path': path.name,
-				'size_bytes': size,
-				'bytes_inspected': consumed
-			})
-
-	except QALimitError:
-		status = 'PARTIAL'
-
-		if 'path' in locals() and 'consumed' in locals():
-			if not file_coverage or file_coverage[-1]['path'] != path.name:
 				file_coverage.append({
 					'path': path.name,
 					'size_bytes': size,
 					'bytes_inspected': consumed
 				})
 
+	except QALimitError:
+		status = 'PARTIAL'
+
 	if len(paths) > MAX_LOG_FILES:
 		status = 'PARTIAL'
 
 	deduplicated_counts = Counter()
-	solver_records = []
-	bandpass_expected_records = []
-	bandpass_good_records = []
-	flux_records = []
-	anomalous_percentages = []
+	by_kind = defaultdict(list)
+
 	warning_contexts = defaultdict(set)
 	unmapped_warning_records = 0
-	environmental_records = []
 
-	for (kind, text), sources in sorted(records.items()):
+	for (kind, text, context), sources in sorted(records.items()):
 		multiplicity = max(sources.values())
+		details = json.loads(context)
+
 		deduplicated_counts[kind] += multiplicity
 
 		record = {
 			'occurrences': multiplicity,
 			'sources': sorted(sources),
-			'excerpt': _portable_log_excerpt(text)
+			'excerpt': _portable_log_excerpt(text),
+			**details
 		}
 
-		if kind == 'solver_intervals':
-			match = _SOLVER_TRIPLE_PATTERN.search(text) or _SOLVER_SLASH_PATTERN.search(text)
-			expected, attempted, succeeded = map(int, match.groups())
-
-			record.update({
-				'expected': expected,
-				'attempted': attempted,
-				'succeeded': succeeded,
-				'counts_consistent': 0 <= succeeded <= attempted <= expected
-			})
-
-			solver_records.append(record)
-
-		elif kind == 'expected_solution_intervals':
-			record['intervals'] = int(_INTERVAL_PATTERN.search(text).group(1))
-			bandpass_expected_records.append(record)
-
-		elif kind == 'bandpass_good_intervals':
-			record['good_intervals'] = int(_GOOD_BANDPASS_PATTERN.search(text).group(1))
-			bandpass_good_records.append(record)
-
-		elif kind == 'reported_flagging_percentage':
-			percentage = float(_FLAG_PERCENT_PATTERN.search(text).group(1))
-
-			if not 0.0 <= percentage <= 100.0:
-				record['reported_percentage'] = percentage
-				anomalous_percentages.append(record)
-
-		elif kind == 'flux_density':
-			flux_records.append(record)
-
-		elif kind == 'leap_second_warning':
-			environmental_records.append(record)
-
-		elif kind == 'insufficient_unflagged_antennas':
-			coordinates = {}
-
-			for name, pattern in _COORDINATE_PATTERNS.items():
-				match = pattern.search(text)
-
-				if match:
-					coordinates[name] = (
-						match.group(0) if name == 'data_time'
-						else int(match.group(1))
-					)
+		if kind == 'insufficient_unflagged_antennas':
+			coordinates = details.get('coordinates', {})
 
 			if set(coordinates) != set(_COORDINATE_PATTERNS):
 				unmapped_warning_records += multiplicity
 				continue
 
-			context = (
+			key = (
 				coordinates['field_id'],
 				coordinates['spw_id'],
 				coordinates['data_time']
 			)
 
-			warning_contexts[context].add(coordinates['channel'])
+			warning_contexts[key].add(coordinates['channel'])
+
+		elif kind == 'reported_flagging_percentage':
+			percentage = record.get('reported_percentage')
+
+			if percentage is not None and not 0 <= percentage <= 100:
+				by_kind['anomalous_flagging_percentages'].append(record)
+
+		else:
+			by_kind[kind].append(record)
 
 	context_records = []
 
@@ -1477,45 +2323,133 @@ def scan_scientific_logs(results, budget):
 			'channel_ranges': channel_ranges(channels)
 		})
 
-	return {
+	solver_records = by_kind['solver_intervals']
+
+	# Aggregate repeated operations by their actual calibration table.
+	# Counts from distinct operations on one table remain included.
+	table_totals = defaultdict(lambda: {
+		'expected': 0,
+		'attempted': 0,
+		'succeeded': 0,
+		'reported_spw_record_count': 0
+	})
+
+	for record in solver_records:
+		table_name = record.get('caltable')
+
+		if not table_name:
+			continue
+
+		summary = table_totals[table_name]
+		multiplicity = record['occurrences']
+
+		for key in ('expected', 'attempted', 'succeeded'):
+			summary[key] += record[key] * multiplicity
+
+		summary['reported_spw_record_count'] += multiplicity
+
+	solver_summary = {
+		'unit': 'reported solution intervals',
+		'record_count': len(solver_records),
+		'reported_record_occurrences': sum(
+			record['occurrences'] for record in solver_records
+		),
+		'inconsistent_record_count': sum(
+			not record['counts_consistent'] for record in solver_records
+		),
+		'expected_sum': sum(
+			record['expected'] * record['occurrences']
+			for record in solver_records
+		),
+		'attempted_sum': sum(
+			record['attempted'] * record['occurrences']
+			for record in solver_records
+		),
+		'succeeded_sum': sum(
+			record['succeeded'] * record['occurrences']
+			for record in solver_records
+		),
+		'by_table': [
+			{
+				'table': table_name,
+				'calibration_kind': calibration_kind(table_name),
+				**summary
+			}
+			for table_name, summary in sorted(table_totals.items())
+		],
+		'unassociated_record_count': sum(
+			not record.get('caltable') for record in solver_records
+		),
+		'records': solver_records[:MAX_DETAIL_GROUPS]
+	}
+
+	# Keep bandpass interval statistics separate from the per-SPW
+	# expected/attempted/succeeded gaincal statistics.
+	bandpass_expected = [
+		record for record in by_kind['expected_solution_intervals']
+		if record.get('task') == 'bandpass'
+	]
+
+	bandpass_good = by_kind['bandpass_good_intervals']
+
+	bandpass_summary = {
+		'unit': 'reported solution intervals',
+		'expected_record_count': len(bandpass_expected),
+		'good_record_count': len(bandpass_good),
+		'expected_sum': (
+			sum(record['intervals'] * record['occurrences'] for record in bandpass_expected)
+			if bandpass_expected else None
+		),
+		'good_sum': (
+			sum(record['good_intervals'] * record['occurrences'] for record in bandpass_good)
+			if bandpass_good else None
+		),
+		'expected_records': bandpass_expected[:MAX_DETAIL_GROUPS],
+		'good_records': bandpass_good[:MAX_DETAIL_GROUPS]
+	}
+
+	# Structured flux-density measurements are retained alongside task
+	# completion and table-write evidence. The reported uncertainty is
+	# not interpreted as the total absolute flux-scale uncertainty.
+	flux_records = by_kind['flux_density']
+
+	result = {
 		'status': status,
 		'log_file_count': len(paths),
 		'log_files': file_coverage,
 		'inspected_bytes': inspected_bytes,
 		'raw_record_counts': dict(raw_counts),
 		'deduplicated_record_counts': dict(deduplicated_counts),
-		'deduplication_method': 'Maximum identical normalized record multiplicity across inspected files',
-		'solver_intervals': {
-			'unit': 'reported solution intervals',
-			'records': solver_records[:MAX_DETAIL_GROUPS],
-			'record_count': len(solver_records),
-			'expected_sum': sum(
-				record['expected'] * record['occurrences']
-				for record in solver_records
-			),
-			'attempted_sum': sum(
-				record['attempted'] * record['occurrences']
-				for record in solver_records
-			),
-			'succeeded_sum': sum(
-				record['succeeded'] * record['occurrences']
-				for record in solver_records
-			)
-		},
-		'expected_solution_intervals': bandpass_expected_records[:MAX_DETAIL_GROUPS],
-		'expected_solution_interval_record_count': len(bandpass_expected_records),
-		'bandpass_good_intervals': bandpass_good_records[:MAX_DETAIL_GROUPS],
-		'bandpass_good_interval_record_count': len(bandpass_good_records),
+		'deduplication_method': (
+			'Maximum identical logical record and scientific-context '
+			'multiplicity across inspected files'
+		),
+		'parser_issues': dict(parser_issues),
+		'solver_intervals': solver_summary,
+		'bandpass_intervals': bandpass_summary,
+		'expected_solution_intervals': by_kind['expected_solution_intervals'][:MAX_DETAIL_GROUPS],
+		'expected_solution_interval_record_count': len(by_kind['expected_solution_intervals']),
+		'bandpass_good_intervals': bandpass_good[:MAX_DETAIL_GROUPS],
+		'bandpass_good_interval_record_count': len(bandpass_good),
+		'gain_delay_good_intervals': by_kind['gain_delay_good_intervals'][:MAX_DETAIL_GROUPS],
 		'warning_contexts': context_records[:MAX_DETAIL_GROUPS],
 		'warning_context_count': len(context_records),
 		'unmapped_warning_records': unmapped_warning_records,
-		'anomalous_flagging_percentages': anomalous_percentages[:MAX_DETAIL_GROUPS],
-		'anomalous_flagging_percentage_record_count': len(anomalous_percentages),
+		'anomalous_flagging_percentages': by_kind['anomalous_flagging_percentages'][:MAX_DETAIL_GROUPS],
+		'anomalous_flagging_percentage_record_count': len(by_kind['anomalous_flagging_percentages']),
 		'flux_density_records': flux_records[:MAX_DETAIL_GROUPS],
 		'flux_density_record_count': len(flux_records),
-		'environmental_warnings': environmental_records[:MAX_DETAIL_GROUPS],
-		'environmental_warning_record_count': len(environmental_records)
-	}		
+		'environmental_warnings': by_kind['leap_second_warning'][:MAX_DETAIL_GROUPS],
+		'environmental_warning_record_count': len(by_kind['leap_second_warning']),
+		'task_completions': by_kind['task_completion'][:MAX_DETAIL_GROUPS],
+		'task_completion_record_count': len(by_kind['task_completion']),
+		'incomplete_tasks': by_kind['task_incomplete'][:MAX_DETAIL_GROUPS],
+		'incomplete_task_record_count': len(by_kind['task_incomplete']),
+		'calibration_table_writes': by_kind['calibration_table_write'][:MAX_DETAIL_GROUPS],
+		'calibration_table_write_record_count': len(by_kind['calibration_table_write'])
+	}
+
+	return result
 	
 	
 def _diagnostic_error(source, exc):
@@ -1558,7 +2492,13 @@ def build_scientific_summary(report):
 				'phase': item.get('phase'),
 				'parameter_values': item.get('parameter_values'),
 				'parameter_units': item.get('parameter_units'),
-				'snr': item.get('snr')
+				'snr': item.get('snr'),
+				'table_metadata': item.get('table_metadata'),
+				'temporal_stability': {
+					key: value
+					for key, value in item.get('temporal_stability', {}).items()
+					if key != 'largest_observed_changes'
+				}
 			}
 			for item in tables
 		],
@@ -1571,6 +2511,23 @@ def build_scientific_summary(report):
 				for key, value in logs.get('solver_intervals', {}).items()
 				if key != 'records'
 			},
+			'bandpass_intervals': {
+				key: value
+				for key, value in logs.get('bandpass_intervals', {}).items()
+				if key not in ('expected_records', 'good_records')
+			},
+			'parser_issues': logs.get('parser_issues'),
+			'flux_density_record_count': logs.get('flux_density_record_count'),
+			'flux_density_measurements': [
+				{
+					key: value for key, value in record.items()
+					if key != 'excerpt'
+				}
+				for record in logs.get('flux_density_records', [])[:32]
+			],
+			'environmental_warning_record_count': logs.get('environmental_warning_record_count'),
+			'task_completion_record_count': logs.get('task_completion_record_count'),
+			'incomplete_task_record_count': logs.get('incomplete_task_record_count'),			
 			'warning_context_count': logs.get('warning_context_count'),
 			'unmapped_warning_records': logs.get('unmapped_warning_records'),
 			'warning_frequency_overlap': report['diagnostics']['warning_frequency_overlap'],
@@ -1578,13 +2535,17 @@ def build_scientific_summary(report):
 				'anomalous_flagging_percentage_record_count'
 			)
 		},
+		'configuration_available': bool(report.get('configuration')),
+		'working_ms_spectral_windows': report.get(
+			'observation', {}
+		).get('working_ms_spectral_windows', []),		
 		'diagnostic_plot_counts': plots.get('counts_by_directory_and_format', {}),
 		'visual_contents_inspected': False
 	}
 
 
 def generate_report(results, configuration=None, table_factory=None,
-		max_seconds=DEFAULT_MAX_SECONDS):
+		max_seconds=DEFAULT_MAX_SECONDS, logs_only=False):
 	"""Generate deterministic scientific measurements for published 1GC products.
 
 	Independent diagnostic failures are recorded without converting a
@@ -1602,6 +2563,12 @@ def generate_report(results, configuration=None, table_factory=None,
 
 	budget = Budget(max_seconds)
 	start = time.monotonic()
+	
+	diagnostic_timings = {}
+
+	def progress(message):
+		"""Emit lightweight operational progress outside the JSON document."""
+		print('INFO: Scientific QA: ' + message, file=sys.stderr, flush=True)	
 
 	limitations = [
 		'Stored valid calibration parameters are not necessarily directly solved parameters.',
@@ -1612,7 +2579,9 @@ def generate_report(results, configuration=None, table_factory=None,
 		'Log deduplication estimates mirrored records, not globally unique scientific events.',
 		'Diagnostic images are inventoried but not visually assessed.',
 		'Visibility DATA and CORRECTED_DATA amplitude statistics are not measured.',
-		'Flux-density log excerpts are not a complete structured fluxscale result.'
+		'Reported fluxscale uncertainties do not include all possible absolute flux-scale systematic uncertainties.',
+		'Temporal diagnostics compare successive available single-channel solutions, not all expected solution intervals.',
+		'Frequency-resolved bandpass temporal stability is not measured by the single-channel temporal diagnostic.'
 	]
 
 	errors = []
@@ -1638,6 +2607,7 @@ def generate_report(results, configuration=None, table_factory=None,
 			'diagnostic_version': DIAGNOSTIC_VERSION
 		},
 		'status': 'COMPLETE',
+		'measurement_mode': 'LOGS_ONLY' if logs_only else 'FULL',		
 		'configuration': config,
 		'limitations': limitations,
 		'diagnostic_errors': errors,
@@ -1667,12 +2637,20 @@ def generate_report(results, configuration=None, table_factory=None,
 
 	# Collect cheap scientific diagnostics before potentially expensive
 	# Measurement Set scans so a time limit cannot discard all useful QA.
+	progress('Inspecting scientific execution logs')
+	section_start = time.monotonic()
+
 	try:
 		diagnostics['solver_diagnostics'] = scan_scientific_logs(results, budget)
 
 	except Exception as exc:
 		errors.append(_diagnostic_error('execution_logs', exc))
 		diagnostics['solver_diagnostics'] = {'status': 'UNAVAILABLE'}
+
+	finally:
+		diagnostic_timings['execution_logs_seconds'] = round(
+			time.monotonic() - section_start, 3
+		)
 
 	try:
 		diagnostics['diagnostic_plots'] = diagnostic_plot_inventory(results)
@@ -1697,7 +2675,9 @@ def generate_report(results, configuration=None, table_factory=None,
 	if not table_paths:
 		limitations.append('No readable first-generation calibration tables discovered.')
 
-	for path in table_paths[:MAX_TABLES]:
+	for path in ([] if logs_only else table_paths[:MAX_TABLES]):
+		progress('Measuring calibration table: ' + path.name)
+		table_start = time.monotonic()
 		try:
 			diagnostics['calibration_tables'].append(
 				measure_calibration_table(path, table_factory, budget)
@@ -1710,6 +2690,11 @@ def generate_report(results, configuration=None, table_factory=None,
 
 			errors.append(item)
 			diagnostics['calibration_tables'].append(item)
+			
+		finally:
+			diagnostic_timings.setdefault('calibration_tables_seconds', {})[
+				'GAINTABLES/' + path.name
+			] = round(time.monotonic() - table_start, 3)			
 
 	if len(table_paths) > MAX_TABLES:
 		limitations.append('Some calibration tables were omitted by the table-count limit.')
@@ -1758,7 +2743,9 @@ def generate_report(results, configuration=None, table_factory=None,
 		except Exception as exc:
 			errors.append(_diagnostic_error('working_ms_spectral_metadata', exc))
 
-	for path in ms_paths[:MAX_TABLES]:
+	for path in ([] if logs_only else ms_paths[:MAX_TABLES]):
+		progress('Measuring visibility flags: ' + path.name)
+		ms_start = time.monotonic()
 		try:
 			item, _ = measure_measurement_set(path, table_factory, budget)
 			item['product_role'] = 'working_ms' if path.name == working_name else 'derived_ms'
@@ -1771,6 +2758,11 @@ def generate_report(results, configuration=None, table_factory=None,
 
 			errors.append(item)
 			diagnostics['measurement_sets'].append(item)
+
+		finally:
+			diagnostic_timings.setdefault('measurement_sets_seconds', {})[
+				path.name
+			] = round(time.monotonic() - ms_start, 3)
 
 	if len(ms_paths) > MAX_TABLES:
 		limitations.append('Some Measurement Sets were omitted by the table-count limit.')
@@ -1790,9 +2782,16 @@ def generate_report(results, configuration=None, table_factory=None,
 			'No supported bandpass good-solution interval records recognized.'
 		)
 
-	if not logs.get('flux_density_record_count'):
+	# A missing fluxscale record is particularly relevant when
+	# flux-scale calibration tables have actually been produced.
+	flux_tables_present = any(
+		calibration_kind(path.name) == 'flux_scale'
+		for path in table_paths
+	)
+
+	if flux_tables_present and not logs.get('flux_density_record_count'):
 		limitations.append(
-			'No supported flux-density log records recognized.'
+			'Flux-scale tables are present but no supported flux-density log records were recognized.'
 		)
 
 	if logs.get('unmapped_warning_records'):
@@ -1800,9 +2799,33 @@ def generate_report(results, configuration=None, table_factory=None,
 			'Some insufficient-antenna warnings could not be mapped to complete scientific coordinates.'
 		)
 
-	if not diagnostics['warning_frequency_overlap']:
+	if logs.get('parser_issues'):
+		limitations.append(
+			'Some CASA log task boundaries or statistics blocks were incomplete.'
+		)
+
+	has_antenna_warnings = bool(
+		logs.get('deduplicated_record_counts', {}).get(
+			'insufficient_unflagged_antennas'
+		)
+	)
+
+	if has_antenna_warnings and not diagnostics['warning_frequency_overlap']:
 		limitations.append(
 			'No complete warning-frequency overlap measurement available.'
+		)
+
+	if any(
+		not item.get('selection_coverage_complete', False)
+		for item in diagnostics['warning_frequency_overlap']
+	):
+		limitations.append(
+			'Some frequency selection expressions or warning coordinates could not be fully interpreted.'
+		)
+
+	if logs_only:
+		limitations.append(
+			'Logs-only diagnostic mode: visibility flag and calibration parameter arrays were intentionally not measured.'
 		)
 
 	coverage = {
@@ -1821,7 +2844,8 @@ def generate_report(results, configuration=None, table_factory=None,
 	}
 
 	report['coverage'] = coverage
-
+	report['diagnostic_timings'] = diagnostic_timings
+	
 	incomplete = any(
 		item['status'] != 'COMPLETE'
 		for key in ('measurement_sets', 'calibration_tables')
@@ -1836,16 +2860,35 @@ def generate_report(results, configuration=None, table_factory=None,
 		or not table_paths
 		or len(ms_paths) > MAX_TABLES
 		or len(table_paths) > MAX_TABLES
-		or diagnostics['solver_diagnostics'].get('status') != 'COMPLETE'
+		or logs.get('status') != 'COMPLETE'
 		or diagnostics['diagnostic_plots'].get('status') != 'COMPLETE'
 		or report['observation']['missing_expected_measurement_sets']
 		or not logs.get('solver_intervals', {}).get('record_count')
+		or logs.get('solver_intervals', {}).get('inconsistent_record_count')
 		or not logs.get('bandpass_good_interval_record_count')
-		or not diagnostics['warning_frequency_overlap']		
+		or (flux_tables_present and not logs.get('flux_density_record_count'))
+		or logs.get('parser_issues')
+		or logs.get('unmapped_warning_records')
+		or (has_antenna_warnings and not diagnostics['warning_frequency_overlap'])
+		or any(
+			not item.get('selection_coverage_complete', False)
+			for item in diagnostics['warning_frequency_overlap']
+		)
 	):
 		report['status'] = 'PARTIAL'
 
-	if not coverage['measurement_sets_measured'] and not coverage['calibration_tables_measured']:
+	if logs_only:
+		# Logs-only mode is not a complete scientific measurement,
+		# even when all supported log records were successfully parsed.
+		report['status'] = (
+			'UNAVAILABLE' if logs.get('status') == 'UNAVAILABLE'
+			else 'PARTIAL'
+		)
+
+	elif (
+		not coverage['measurement_sets_measured']
+		and not coverage['calibration_tables_measured']
+	):
 		report['status'] = 'UNAVAILABLE'
 
 	# The image build records the exact upstream OXKAT source revision.
@@ -1885,6 +2928,42 @@ def serialize_report(report):
 
 	if len(payload) <= MAX_REPORT_BYTES:
 		return payload
+		
+	# First remove verbose temporal examples while preserving scientific
+	# distributions, spectral measurements, solver records and the
+	# primary compact summary.
+	compact = json.loads(payload)
+
+	removed_examples = 0
+
+	for table in compact.get('diagnostics', {}).get('calibration_tables', []):
+		temporal = table.get('temporal_stability', {})
+		examples = temporal.pop('largest_observed_changes', None)
+
+		if examples:
+			removed_examples += sum(
+				len(records) for records in examples.values()
+			)
+
+	if removed_examples:
+		compact['status'] = (
+			'PARTIAL' if compact['status'] == 'COMPLETE'
+			else compact['status']
+		)
+
+		compact['limitations'].append(
+			'Detailed temporal extreme examples omitted to satisfy the serialized report size limit.'
+		)
+
+		compact['report_compaction'] = {
+			'original_report_size_bytes': len(payload),
+			'omitted_temporal_example_count': removed_examples
+		}
+
+		compact_payload = encode(compact)
+
+		if len(compact_payload) <= MAX_REPORT_BYTES:
+			return compact_payload		
 
 	# Keep the important scientific quantities rather than truncate
 	# raw JSON bytes or silently remove arbitrary nested records.
@@ -1945,7 +3024,12 @@ def main():
 	parser.add_argument('--results', required=True)
 	parser.add_argument('--output', required=True)
 	parser.add_argument('--max-seconds', type=int, default=DEFAULT_MAX_SECONDS)
-
+	parser.add_argument(
+		'--logs-only',
+		action='store_true',
+		help='Inspect execution logs and spectral metadata without scanning scientific parameter arrays'
+	)
+	
 	parser.add_argument(
 		'--effective-config',
 		action='store_true',
@@ -1961,7 +3045,8 @@ def main():
 	report = generate_report(
 		args.results,
 		configuration=configuration,
-		max_seconds=args.max_seconds
+		max_seconds=args.max_seconds,
+		logs_only=args.logs_only
 	)
 
 	size = write_report(report, args.output)
