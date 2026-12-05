@@ -768,6 +768,11 @@ manifest = {
 		}[os.environ['STAGE']]),
 		'logs': logs,
 		'oxkat_config_overrides': artifact('oxkat_config_overrides.json'),
+		# Optional application-side quantitative scientific diagnostics.
+		'scientific_qa': (
+			artifact('scientific_qa.json')
+			if os.environ['STAGE'] == '1GC' else None
+		),		
 	},
 }
 
@@ -1267,6 +1272,30 @@ if [[ "$STAGE" == "1GC" ]]; then
 	fi
 
 	copy_outputs
+
+	# Generate quantitative scientific QA only after successful 1GC
+	# execution and publication of the scientific products and logs.
+	#
+	# The helper reads the published private derived products and
+	# uses the active run-specific OXKAT configuration.
+	#
+	# A diagnostic failure must not invalidate successfully published
+	# scientific products or trigger another calibration execution.
+	if [[ "$RUN" == true && "$STATUS" == completed ]]; then
+		echo "INFO: Generating deterministic OXKAT 1GC scientific QA..."
+
+		if ! timeout --kill-after=30s 960s \
+			/usr/bin/python3 /opt/caesar/oxkat_scientific_qa.py \
+			--results "$OUT_DIR" \
+			--output "$OUT_DIR/scientific_qa.json" \
+			--effective-config \
+			--max-seconds 900; then
+
+			echo "WARNING: OXKAT scientific QA generation failed or exceeded its time budget." >&2
+			echo "WARNING: Published scientific products remain available." >&2
+		fi
+	fi
+
 	write_manifest "$STATUS" 0
 
 	if [[ "$WAIT_COPY" == true ]]; then

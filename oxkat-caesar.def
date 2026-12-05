@@ -17,6 +17,7 @@ From: oxkat-0.41.sif
     helpers/oxkat_scientific_config.py /opt/caesar/oxkat_scientific_config.py
     helpers/oxkat_target_info.py /opt/caesar/oxkat_target_info.py
     helpers/oxkat_ms_identity.py /opt/caesar/oxkat_ms_identity.py
+    helpers/oxkat_scientific_qa.py /opt/caesar/oxkat_scientific_qa.py   
     helpers/oxkat_preview.py /opt/caesar/oxkat_preview.py
     helpers/oxkat_preview_layout.py /opt/caesar/oxkat_preview_layout.py
 
@@ -183,6 +184,8 @@ PY
     test -f /opt/caesar/oxkat_scientific_config.py
     test -f /opt/caesar/oxkat_target_info.py
     test -f /opt/caesar/oxkat_ms_identity.py
+    test -f /opt/caesar/oxkat_scientific_qa.py
+    test -x /usr/bin/timeout
     test -x /usr/bin/rclone
 
     PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c '
@@ -199,6 +202,22 @@ from oxkat_ms_identity import verify, MSIdentityError
 from pyrap.tables import table
 print("OXKAT MS identity checker OK")
 '
+
+    PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c '
+import sys
+sys.path.insert(0, "/opt/caesar")
+from oxkat_scientific_qa import RunningStats, CircularStats, count_summary
+from pyrap.tables import table
+
+assert count_summary(10, 4)["flagged_fraction"] == 0.4
+
+stats = RunningStats()
+stats.add([1.0, 2.0, 3.0])
+assert stats.result()["mean"] == 2.0
+
+print("OXKAT scientific QA dependencies and quantitative primitives OK")
+'
+
 
     /usr/bin/python3 -c 'import numpy, astropy'
     
