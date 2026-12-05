@@ -161,13 +161,26 @@ def test_optional_source_finding_failure_does_not_fail_preview(tmp_path, monkeyp
 	assert (out / 'image_qa.json').exists()
 
 
-def test_flux_statistics_summary(tmp_path):
+@pytest.mark.parametrize('extension, catalog_format', [
+	('.fits', 'fits'),
+	('.tab', 'ascii.tab')
+])
+def test_flux_statistics_summary(tmp_path, extension, catalog_format):
+	"""Verify equivalent scientific statistics for FITS and ASCII catalogs."""
 	from astropy.table import Table
 	from oxkat_preview import _catalog_summary
-	catalog = tmp_path / 'components.fits'
-	Table({'peak_flux': [1.0, 2.0, 4.0], 'int_flux': [1.2, 2.6, 5.0],
-		'island': [1, 1, 2], 'ra': [100., 101., 102.],
-		'dec': [-30., -31., -32.], 'local_rms': [0.1, 0.1, 0.2]}).write(catalog)
+
+	catalog = tmp_path / ('components' + extension)
+
+	Table({
+		'peak_flux': [1.0, 2.0, 4.0],
+		'int_flux': [1.2, 2.6, 5.0],
+		'island': [1, 1, 2],
+		'ra': [100., 101., 102.],
+		'dec': [-30., -31., -32.],
+		'local_rms': [0.1, 0.1, 0.2]
+	}).write(catalog, format=catalog_format)
+
 	result = _catalog_summary(catalog)
 	assert result['component_count'] == 3
 	assert result['island_count'] == 2

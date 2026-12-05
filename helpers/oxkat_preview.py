@@ -309,9 +309,22 @@ def _map_preview(path, out, identifier, label):
 		product_kind='bane_%s_map' % label
 	)
 
+
 def _catalog_summary(path, *, limit=10):
-	"""Summarize an Aegean tab-separated component catalog."""
-	components = Table.read(str(path), format='ascii.tab')
+	"""Summarize an Aegean component catalog in FITS or tab-separated format."""
+	path = Path(path)
+
+	# Preserve native Aegean tab-separated catalog support while
+	# allowing equivalent FITS binary table catalogs.
+	suffix = path.suffix.lower()
+
+	if suffix in ('.fits', '.fit', '.fts'):
+		components = Table.read(str(path), format='fits')
+	elif suffix == '.tab':
+		components = Table.read(str(path), format='ascii.tab')
+	else:
+		components = Table.read(str(path))
+
 	count = len(components)
 	cols = set(components.colnames)
 	def finite_column(name):
