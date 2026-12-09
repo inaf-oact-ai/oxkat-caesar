@@ -769,3 +769,21 @@ def write_report(report, destination, *, serializer=None):
 			temporary.unlink(missing_ok=True)
 
 	return len(payload)
+	
+def read_published_report_status(destination):
+	"""Read the status of the serialized scientific QA report.
+
+	The published report may differ from the original in-memory
+	report because bounded serialization can omit detailed records.
+	"""
+	destination = Path(destination)
+
+	with destination.open(encoding='utf-8') as stream:
+		document = json.load(stream)
+
+	status = document.get('status')
+
+	if status not in ('COMPLETE', 'PARTIAL', 'UNAVAILABLE'):
+		raise ValueError('Invalid published scientific QA report status')
+
+	return status	

@@ -344,3 +344,61 @@ def test_atomic_writer_preserves_existing_report_on_failure(tmp_path):
 	assert destination.read_bytes() == b'{"previous":true}\n'
 
 	assert not list(tmp_path.glob('.scientific-qa-*.tmp'))	
+	
+	
+def test_published_report_status_reflects_compaction(tmp_path):
+	"""Read the actual serialized status rather than in-memory status."""
+	report = {
+		'status': 'COMPLETE',
+		'summary': {'measurement': 0.48},
+		'limitations': [],
+		'diagnostics': {
+			'large_detail': 'x' * 10000,
+		},
+	}
+
+	destination = tmp_path / 'scientific_qa.json'
+
+	def bounded_serializer(document):
+		"""Force detailed diagnostic compaction for this test."""
+		return qa.serialize_report(document, max_bytes=1024)
+
+	size = qa.write_report(
+		report,
+		destination,
+		serializer=bounded_serializer,
+	)
+
+	assert size <= 1024
+	assert report['status'] == 'COMPLETE'
+	assert qa.read_published_report_status(destination) == 'PARTIAL'
+
+
+@pytest.mark.parametrize('status', [
+	'COMPLETE',
+	'PARTIAL',
+	'UNAVAILABLE',
+])
+def test_read_valid_published_report_status(tmp_path, status):
+	"""Accept all supported diagnostic report statuses."""
+	destination = tmp_path / 'scientific_qa.json'
+
+	destination.write_text(json.dumps({'status': status}))
+
+	assert qa.read_published_report_status(destination) == status
+
+
+@pytest.mark.parametrize('document', [
+	{},
+	{'status': None},
+	{'status': 'SUCCESS'},
+	{'status': 'ACCEPTABLE'},
+])
+def test_invalid_published_report_status(tmp_path, document):
+	"""Reject missing or unsupported diagnostic report statuses."""
+	destination = tmp_path / 'scientific_qa.json'
+
+	destination.write_text(json.dumps(document))
+
+	with pytest.raises(ValueError):
+		qa.read_published_report_status(destination)	

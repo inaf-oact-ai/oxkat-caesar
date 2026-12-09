@@ -24,6 +24,7 @@ from oxkat_scientific_qa_common import (
 	read_project_info,
 	write_report,
 	_diagnostic_error as diagnostic_error,
+	read_published_report_status,	
 )
 
 
@@ -799,11 +800,13 @@ def main():
 
 	size = write_report(report, args.output)
 
-	print(
-		'INFO: OXKAT FLAG scientific QA status=%s, bytes=%d'
-		% (report['status'], size)
-	)
+	# Report the actual published status, including report compaction.
+	published_status = read_published_report_status(args.output)
 
+	print(
+		'INFO: OXKAT FLAG scientific QA generated_status=%s, published_status=%s, bytes=%d'
+		% (report['status'], published_status, size)
+	)
 
 if __name__ == '__main__':
 	main()

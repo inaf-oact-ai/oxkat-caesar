@@ -2431,9 +2431,12 @@ def main():
 
 	size = write_report(report, args.output)
 
+	# Report both measurement-generation and serialized report status.
+	published_status = qa_common.read_published_report_status(args.output)
+
 	print(
-		'INFO: OXKAT scientific QA status=%s, bytes=%d' %
-		(report['status'], size)
+		'INFO: OXKAT 1GC scientific QA generated_status=%s, published_status=%s, bytes=%d'
+		% (report['status'], published_status, size)
 	)
 
 
