@@ -7,8 +7,8 @@ from unittest.mock import Mock
 import pytest
 
 import oxkat_flag_scientific_qa as qa
-
-from oxkat_scientific_qa import Budget
+import oxkat_scientific_qa_common as qa_common
+from oxkat_scientific_qa_common import Budget
 
 
 def make_image_product(kind, identifier):

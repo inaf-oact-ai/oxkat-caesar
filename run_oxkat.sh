@@ -1285,7 +1285,7 @@ if [[ "$STAGE" == "1GC" ]]; then
 		echo "INFO: Generating deterministic OXKAT 1GC scientific QA..."
 
 		if ! timeout --kill-after=30s 960s \
-			/usr/bin/python3 /opt/caesar/oxkat_scientific_qa.py \
+			/usr/bin/python3 /opt/caesar/oxkat_1gc_scientific_qa.py \
 			--results "$OUT_DIR" \
 			--output "$OUT_DIR/scientific_qa.json" \
 			--effective-config \

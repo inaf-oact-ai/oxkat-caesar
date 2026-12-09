@@ -17,8 +17,9 @@ From: oxkat-0.41.sif
     helpers/oxkat_scientific_config.py /opt/caesar/oxkat_scientific_config.py
     helpers/oxkat_target_info.py /opt/caesar/oxkat_target_info.py
     helpers/oxkat_ms_identity.py /opt/caesar/oxkat_ms_identity.py
-    helpers/oxkat_scientific_qa.py /opt/caesar/oxkat_scientific_qa.py
-    helpers/oxkat_flag_scientific_qa.py /opt/caesar/oxkat_flag_scientific_qa.py      
+    helpers/oxkat_scientific_qa_common.py /opt/caesar/oxkat_scientific_qa_common.py
+    helpers/oxkat_1gc_scientific_qa.py /opt/caesar/oxkat_1gc_scientific_qa.py
+    helpers/oxkat_flag_scientific_qa.py /opt/caesar/oxkat_flag_scientific_qa.py    
     helpers/oxkat_preview.py /opt/caesar/oxkat_preview.py
     helpers/oxkat_preview_layout.py /opt/caesar/oxkat_preview_layout.py
 
@@ -185,7 +186,7 @@ PY
     test -f /opt/caesar/oxkat_scientific_config.py
     test -f /opt/caesar/oxkat_target_info.py
     test -f /opt/caesar/oxkat_ms_identity.py
-    test -f /opt/caesar/oxkat_scientific_qa.py
+    test -f /opt/caesar/oxkat_1gc_scientific_qa.py
     test -f /opt/caesar/oxkat_flag_scientific_qa.py
     /usr/bin/python3 /opt/caesar/oxkat_flag_scientific_qa.py --help    
     test -x /usr/bin/timeout
@@ -209,7 +210,7 @@ print("OXKAT MS identity checker OK")
     PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c '
 import sys
 sys.path.insert(0, "/opt/caesar")
-from oxkat_scientific_qa import RunningStats, CircularStats, count_summary
+from oxkat_scientific_qa_common import RunningStats, CircularStats, count_summary
 from pyrap.tables import table
 
 assert count_summary(10, 4)["flagged_fraction"] == 0.4

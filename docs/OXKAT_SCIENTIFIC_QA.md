@@ -124,7 +124,7 @@ limitations.
 
 Inside an OXKAT-compatible scientific environment:
 
-    python3 /opt/caesar/oxkat_scientific_qa.py \
+    python3 /opt/caesar/oxkat_1gc_scientific_qa.py \
         --results /path/to/published/results \
         --output /path/to/new/scientific_qa.json \
         --max-seconds 900
@@ -187,3 +187,44 @@ Its report is explicitly marked LOGS_ONLY and cannot be interpreted
 as a complete scientific QA measurement.
 
 Production scientific QA continues to use the full measurement mode.
+
+## FLAG scientific QA
+
+Successful FLAG execution produces a deterministic scientific_qa.json
+report after scientific product publication and imaging preview generation.
+
+The FLAG report uses the common scientific QA envelope with producer
+stage FLAG and a stage-specific scientific summary.
+
+It independently measures final target Measurement Set flagging using
+the existing read-only FLAG and FLAG_ROW measurement infrastructure.
+
+Tricolour-reported original and final flagging fractions are retained
+separately from independently measured final Measurement Set fractions.
+
+Imaging statistics, source-finding measurements and retained preview
+associations are aggregated from previews/image_qa.json.
+
+The original imaging QA report remains the detailed imaging catalog.
+The compact scientific QA report does not regenerate imaging products
+or repeat source finding.
+
+The report does not establish scientific acceptance or visual inspection.
+
+Historical imaging QA reports without imaging family metadata remain
+supported. Missing metadata is not inferred.
+
+Standalone execution supports an explicitly supplied imaging QA report:
+
+    python3 /opt/caesar/oxkat_flag_scientific_qa.py \
+        --results /path/to/flag/results \
+        --target TARGET \
+        --target-ms TARGET.ms \
+        --image-qa /path/to/image_qa.json \
+        --output /path/to/new/scientific_qa.json \
+        --max-seconds 900
+
+The effective-config option must only be used with the corresponding
+active run-local scientific configuration.
+
+Do not modify historical retained scientific products.

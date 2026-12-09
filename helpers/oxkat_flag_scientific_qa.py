@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import sys
 
-from oxkat_scientific_qa import (
+from oxkat_scientific_qa_common import (
 	Budget,
 	DEFAULT_MAX_SECONDS,
 	QALimitError,
@@ -23,6 +23,7 @@ from oxkat_scientific_qa import (
 	measure_measurement_set,
 	read_project_info,
 	write_report,
+	_diagnostic_error as diagnostic_error,
 )
 
 
@@ -66,15 +67,6 @@ TRICOLOUR_SCOPES = {
 	'Per field:': 'fields',
 	'Per baseline:': 'baselines',
 }
-
-
-def diagnostic_error(source, exc):
-	"""Represent unavailable diagnostics without exposing internal paths."""
-	return {
-		'source': source,
-		'status': 'UNAVAILABLE',
-		'error_type': type(exc).__name__,
-	}
 
 
 def read_json_artifact(path, max_bytes):
