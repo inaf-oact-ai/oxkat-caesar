@@ -17,7 +17,8 @@ From: oxkat-0.41.sif
     helpers/oxkat_scientific_config.py /opt/caesar/oxkat_scientific_config.py
     helpers/oxkat_target_info.py /opt/caesar/oxkat_target_info.py
     helpers/oxkat_ms_identity.py /opt/caesar/oxkat_ms_identity.py
-    helpers/oxkat_scientific_qa.py /opt/caesar/oxkat_scientific_qa.py   
+    helpers/oxkat_scientific_qa.py /opt/caesar/oxkat_scientific_qa.py
+    helpers/oxkat_flag_scientific_qa.py /opt/caesar/oxkat_flag_scientific_qa.py      
     helpers/oxkat_preview.py /opt/caesar/oxkat_preview.py
     helpers/oxkat_preview_layout.py /opt/caesar/oxkat_preview_layout.py
 
@@ -185,6 +186,8 @@ PY
     test -f /opt/caesar/oxkat_target_info.py
     test -f /opt/caesar/oxkat_ms_identity.py
     test -f /opt/caesar/oxkat_scientific_qa.py
+    test -f /opt/caesar/oxkat_flag_scientific_qa.py
+    /usr/bin/python3 /opt/caesar/oxkat_flag_scientific_qa.py --help    
     test -x /usr/bin/timeout
     test -x /usr/bin/rclone
 

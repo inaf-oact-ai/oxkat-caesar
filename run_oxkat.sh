@@ -771,8 +771,8 @@ manifest = {
 		# Optional application-side quantitative scientific diagnostics.
 		'scientific_qa': (
 			artifact('scientific_qa.json')
-			if os.environ['STAGE'] == '1GC' else None
-		),		
+			if os.environ['STAGE'] in ('1GC', 'FLAG') else None
+		),	
 	},
 }
 
@@ -1351,6 +1351,29 @@ if [[ "$STAGE" == "FLAG" ]]; then
 
 	copy_outputs
 	generate_image_previews
+
+	# Generate deterministic FLAG scientific QA after publishing the
+	# target Measurement Set, processing logs and imaging diagnostics.
+	#
+	# QA generation is diagnostic only. Failure must not invalidate
+	# the published scientific results or cause FLAG to execute again.
+	if [[ "$RUN" == true && "$STATUS" == completed ]]; then
+		echo "INFO: Generating deterministic OXKAT FLAG scientific QA..."
+
+		if ! timeout --kill-after=30s 960s \
+			/usr/bin/python3 /opt/caesar/oxkat_flag_scientific_qa.py \
+			--results "$OUT_DIR" \
+			--target "$TARGET_NAME" \
+			--target-ms "$MS_NAME" \
+			--output "$OUT_DIR/scientific_qa.json" \
+			--effective-config \
+			--max-seconds 900; then
+
+			echo "WARNING: OXKAT FLAG scientific QA generation failed or exceeded its time budget." >&2
+			echo "WARNING: Published scientific products remain available." >&2
+		fi
+	fi	
+	
 	write_manifest "$STATUS" 0
 
 	if [[ "$WAIT_COPY" == true ]]; then
