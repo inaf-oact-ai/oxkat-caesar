@@ -686,4 +686,53 @@ def test_logs_only_mode_does_not_open_scientific_main_tables(
 		'channel_count'
 	] == 2
 	
-		
+def test_1gc_temporal_compaction_preserves_other_diagnostics(monkeypatch):
+	"""Preserve the existing calibration-specific compaction policy."""
+	report = {
+		'status': 'COMPLETE',
+		'summary': {
+			'calibration_tables': [{
+				'solutions': {'valid_fraction': 0.95},
+			}],
+		},
+		'limitations': [],
+		'diagnostics': {
+			'calibration_tables': [{
+				'temporal_stability': {
+					'series_count': 10,
+					'largest_observed_changes': {
+						'amplitude': [
+							{'detail': 'x' * 10000},
+						],
+					},
+				},
+			}],
+			'solver_diagnostics': {
+				'status': 'COMPLETE',
+			},
+		},
+	}
+
+	monkeypatch.setattr(qa, 'MAX_REPORT_BYTES', 2048)
+
+	document = json.loads(qa.serialize_report(report))
+
+	assert document['status'] == 'PARTIAL'
+	assert document['summary'] == report['summary']
+
+	temporal = document['diagnostics']['calibration_tables'][0][
+		'temporal_stability'
+	]
+
+	assert temporal['series_count'] == 10
+	assert 'largest_observed_changes' not in temporal
+
+	assert document['diagnostics']['solver_diagnostics'] == {
+		'status': 'COMPLETE',
+	}
+
+	assert document['report_compaction']['omitted_temporal_example_count'] == 1
+
+	assert 'largest_observed_changes' in report['diagnostics'][
+		'calibration_tables'
+	][0]['temporal_stability']

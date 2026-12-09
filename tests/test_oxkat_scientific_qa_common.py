@@ -187,3 +187,160 @@ def test_report_size_limit_preserves_primary_summary(monkeypatch):
 	assert document['diagnostics']['details_omitted'] is True
 	assert document['diagnostics']['omitted_sections'] == ['large_detail']
 	
+def test_compaction_preserves_provenance_and_coverage():
+	"""Detailed diagnostic omission must preserve primary evidence."""
+	report = {
+		'status': 'COMPLETE',
+		'summary': {
+			'measurement_sets': [{
+				'row_coverage': 1.0,
+				'all_samples': {
+					'total': 100,
+					'flagged': 48,
+					'unflagged': 52,
+					'flagged_fraction': 0.48,
+				},
+			}],
+		},
+		'coverage': {
+			'measurement_sets': 'COMPLETE',
+		},
+		'provenance': {
+			'source_report': {
+				'sha256': 'a' * 64,
+			},
+		},
+		'diagnostic_errors': [],
+		'limitations': [],
+		'diagnostics': {
+			'large_detail': 'x' * 10000,
+		},
+	}
+
+	payload = qa.serialize_report(report, max_bytes=2048)
+	document = json.loads(payload)
+
+	assert len(payload) <= 2048
+
+	assert document['status'] == 'PARTIAL'
+	assert document['summary'] == report['summary']
+	assert document['coverage'] == report['coverage']
+	assert document['provenance'] == report['provenance']
+	assert document['diagnostic_errors'] == []
+
+	assert document['diagnostics']['details_omitted'] is True
+
+	assert document['report_compaction']['omitted_sections'] == [
+		'large_detail',
+	]
+
+	assert document['report_compaction']['original_report_size_bytes'] > 2048
+
+	# Serialization must not mutate its input report.
+	assert report['status'] == 'COMPLETE'
+	assert report['limitations'] == []
+	assert 'report_compaction' not in report
+	assert 'large_detail' in report['diagnostics']
+
+
+def test_stage_specific_compaction_precedes_common_fallback():
+	"""A stage may preserve useful details through a custom policy."""
+	report = {
+		'status': 'COMPLETE',
+		'summary': {'measurement': 0.48},
+		'limitations': [],
+		'diagnostics': {
+			'useful_detail': {'count': 10},
+			'verbose_examples': 'x' * 10000,
+		},
+	}
+
+	def compact_details(document, original_size):
+		"""Remove only the verbose stage-specific examples."""
+		document['diagnostics'].pop('verbose_examples')
+		document['status'] = 'PARTIAL'
+
+		document['report_compaction'] = {
+			'original_report_size_bytes': original_size,
+			'omitted_examples': True,
+		}
+
+		return document
+
+	document = json.loads(qa.serialize_report(
+		report,
+		max_bytes=1024,
+		compact_details=compact_details,
+	))
+
+	assert document['summary'] == report['summary']
+	assert document['diagnostics']['useful_detail'] == {'count': 10}
+	assert 'verbose_examples' not in document['diagnostics']
+	assert document['report_compaction']['omitted_examples'] is True
+
+	assert 'verbose_examples' in report['diagnostics']
+
+
+def test_common_fallback_preserves_original_envelope():
+	"""An insufficient custom compaction must not damage the fallback."""
+	report = {
+		'status': 'COMPLETE',
+		'summary': {'measurement': 0.48},
+		'limitations': [],
+		'diagnostics': {
+			'detail_a': 'x' * 10000,
+			'detail_b': 'y' * 10000,
+		},
+	}
+
+	def compact_details(document, original_size):
+		"""Remove some details but leave the document oversized."""
+		document['diagnostics'].pop('detail_a')
+		return document
+
+	document = json.loads(qa.serialize_report(
+		report,
+		max_bytes=1024,
+		compact_details=compact_details,
+	))
+
+	assert document['summary'] == report['summary']
+
+	assert document['report_compaction']['omitted_sections'] == [
+		'detail_a',
+		'detail_b',
+	]
+
+
+def test_oversized_primary_summary_fails_closed():
+	"""Never silently truncate scientifically important summary values."""
+	report = {
+		'status': 'COMPLETE',
+		'summary': {'large_measurement': 'x' * 10000},
+		'limitations': [],
+		'diagnostics': {},
+	}
+
+	with pytest.raises(qa.QALimitError):
+		qa.serialize_report(report, max_bytes=1024)
+
+
+def test_atomic_writer_preserves_existing_report_on_failure(tmp_path):
+	"""Failed serialization must not replace a previously published file."""
+	destination = tmp_path / 'scientific_qa.json'
+	destination.write_bytes(b'{"previous":true}\n')
+
+	def failed_serializer(report):
+		"""Simulate a scientific report exceeding its resource budget."""
+		raise qa.QALimitError('Synthetic report size limit')
+
+	with pytest.raises(qa.QALimitError):
+		qa.write_report(
+			{},
+			destination,
+			serializer=failed_serializer,
+		)
+
+	assert destination.read_bytes() == b'{"previous":true}\n'
+
+	assert not list(tmp_path.glob('.scientific-qa-*.tmp'))	

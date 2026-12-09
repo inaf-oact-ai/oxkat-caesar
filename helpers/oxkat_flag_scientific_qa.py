@@ -28,13 +28,17 @@ from oxkat_scientific_qa_common import (
 
 
 SCHEMA_VERSION = '1.0'
-DIAGNOSTIC_VERSION = '1.0'
+DIAGNOSTIC_VERSION = '1.1'
 
 IMAGE_QA_SCHEMA = 'caesar.oxkat-image-previews.v2'
 
 MAX_IMAGE_QA_BYTES = 16 * 1024 * 1024
 MAX_TRICOLOUR_LOG_BYTES = 32 * 1024 * 1024
 MAX_TRICOLOUR_RECORDS = 100000
+
+# Retain a small deterministic selection of poorly covered scientific
+# groups in the primary summary, independently of detailed diagnostics.
+MAX_SUMMARY_GROUPS = 5
 
 REQUIRED_IMAGE_KINDS = (
 	'mfs_restored_image',
@@ -67,6 +71,7 @@ TRICOLOUR_SCOPES = {
 	'Per field:': 'fields',
 	'Per baseline:': 'baselines',
 }
+
 
 
 def read_json_artifact(path, max_bytes):
@@ -132,8 +137,81 @@ def validate_ms_name(name):
 	return name
 
 
+def summarize_visibility_groups(section):
+	"""Preserve bounded representative scientific group coverage.
+
+	Group records are selected by measured flagged fraction, not by
+	assumed antenna quality or scientific importance.
+
+	The number of omitted records includes omissions already made by
+	the underlying Measurement Set diagnostic implementation.
+	"""
+	if not isinstance(section, dict):
+		return None
+
+	groups = section.get('groups', [])
+
+	if not isinstance(groups, list):
+		raise ValueError('Invalid visibility group inventory')
+
+	observed = [
+		item for item in groups
+		if item.get('total', 0) > 0
+		and item.get('flagged_fraction') is not None
+	]
+
+	selected = sorted(
+		observed,
+		key=lambda item: (-item['flagged_fraction'], item['id'])
+	)[:MAX_SUMMARY_GROUPS]
+
+	group_count = section.get('group_count', len(groups))
+
+	return {
+		'group_count': group_count,
+		'available_group_record_count': len(groups),
+		'returned_group_count': len(selected),
+		'omitted_group_count': group_count - len(selected),
+		'selection_method': 'highest_measured_flagged_fraction',
+		'groups': selected,
+	}
+
+
+def summarize_data_description(measurement):
+	"""Retain compact spectral and subgroup flagging measurements.
+
+	Data-description identities are preserved so distinct spectral
+	windows and polarization configurations are not combined.
+	"""
+	return {
+		'status': measurement.get('status'),
+		'data_description_id': measurement.get('data_description_id'),
+		'spectral_window_id': measurement.get('spectral_window_id'),
+		'polarization_id': measurement.get('polarization_id'),
+		'rows_total': measurement.get('rows_total'),
+		'rows_processed': measurement.get('rows_processed'),
+		'row_coverage': measurement.get('row_coverage'),
+		'flag_row_true_count': measurement.get('flag_row_true_count'),
+		'all_samples': measurement.get('all_samples'),
+		'cross_correlations': measurement.get('cross_correlations'),
+		'cross_correlation_channels': measurement.get('cross_correlation_channels'),
+		'cross_correlation_polarizations': measurement.get(
+			'cross_correlation_polarizations', []
+		),
+		'cross_correlation_fields': summarize_visibility_groups(
+			measurement.get('cross_correlation_fields')
+		),
+		'cross_correlation_antennas': summarize_visibility_groups(
+			measurement.get('cross_correlation_antennas')
+		),
+		'cross_correlation_scans': summarize_visibility_groups(
+			measurement.get('cross_correlation_scans')
+		),
+	}
+
+
 def summarize_measurement_set(measurement):
-	"""Retain the primary independent visibility flagging measurements."""
+	"""Retain independent final visibility and spectral coverage diagnostics."""
 	return {
 		'path': measurement['path'],
 		'status': measurement['status'],
@@ -146,6 +224,10 @@ def summarize_measurement_set(measurement):
 		'spectral_windows': measurement.get('spectral_windows', []),
 		'all_samples': measurement.get('all_samples'),
 		'cross_correlations': measurement.get('cross_correlations'),
+		'data_descriptions': [
+			summarize_data_description(item)
+			for item in measurement.get('data_descriptions', [])
+		],
 	}
 
 
@@ -548,7 +630,9 @@ def generate_flag_report(results, target, target_ms, configuration=None,
 		'Primary-beam correction can intentionally exclude regions and increase local noise.',
 		'Mask coverage fraction is not established by mask extrema alone.',
 		'Diagnostic preview availability does not establish visual inspection.',
-		'Detailed spectral image products remain in the original imaging QA report.',
+		'Detailed spectral image products remain in the original imaging QA report. ',
+		'Representative visibility group records are selected by highest measured flagged fraction and are not a representative statistical sample.',
+		'Channel-width sums with unflagged samples describe nominal spectral coverage, not effective sensitivity.',		
 	]
 
 	report = {
@@ -569,6 +653,7 @@ def generate_flag_report(results, target, target_ms, configuration=None,
 		'coverage': {},
 		'limitations': limitations,
 		'diagnostic_errors': errors,
+		'provenance': {},		
 		'summary': {
 			'measurement_sets': [],
 			'flagging': {'status': 'UNAVAILABLE'},
@@ -621,11 +706,17 @@ def generate_flag_report(results, target, target_ms, configuration=None,
 		summary['visual_evidence'] = imaging.pop('visual_evidence')
 		summary['imaging'] = imaging
 
-		diagnostics['image_qa'] = {
+		# Preserve compact source provenance independently of verbose
+		# diagnostics, including when report compaction is necessary.
+		report['provenance']['image_qa'] = {
 			'source': 'image_qa.json',
 			'sha256': digest,
 			'schema': image_qa['schema'],
 			'external_standalone_input': image_qa_path is not None,
+		}
+
+		diagnostics['image_qa'] = {
+			**report['provenance']['image_qa'],
 			'preview_errors': image_qa['errors'],
 		}
 

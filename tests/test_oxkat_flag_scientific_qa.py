@@ -312,6 +312,20 @@ def test_complete_flag_report(tmp_path, monkeypatch):
 	assert report['summary']['flagging']['target_measurements'][0]['final_flagged_fraction'] == pytest.approx(0.48302)
 
 	assert report['summary']['imaging']['status'] == 'COMPLETE'
+	
+	assert report['provenance']['image_qa']['schema'] == qa.IMAGE_QA_SCHEMA
+
+	assert report['provenance']['image_qa']['external_standalone_input'] is False
+
+	# Verify the actual source JSON digest, rather than only testing
+	# whether a provenance field was populated.
+	import hashlib
+
+	expected_digest = hashlib.sha256(
+		(preview_dir / 'image_qa.json').read_bytes()
+	).hexdigest()
+
+	assert report['provenance']['image_qa']['sha256'] == expected_digest	
 
 	assert report['coverage']['measurement_sets'] == 'COMPLETE'
 	assert report['coverage']['visual_contents_inspected'] is False
@@ -356,3 +370,161 @@ def test_invalid_target_ms_identity(name):
 	"""Reject paths instead of explicit published MS identities."""
 	with pytest.raises(ValueError):
 		qa.validate_ms_name(name)
+		
+def test_visibility_group_summary_is_bounded():
+	"""Retain the most flagged measured groups with omission accounting."""
+	section = {
+		'group_count': 10,
+		'returned_group_count': 8,
+		'omitted_group_count': 2,
+		'groups': [
+			{
+				'id': index,
+				'name': 'antenna-%d' % index,
+				'total': 100,
+				'flagged': index * 10,
+				'unflagged': 100 - index * 10,
+				'flagged_fraction': index / 10,
+			}
+			for index in range(8)
+		],
+	}
+
+	summary = qa.summarize_visibility_groups(section)
+
+	assert summary['group_count'] == 10
+	assert summary['available_group_record_count'] == 8
+	assert summary['returned_group_count'] == qa.MAX_SUMMARY_GROUPS
+	assert summary['omitted_group_count'] == 5
+
+	assert [item['id'] for item in summary['groups']] == [
+		7, 6, 5, 4, 3,
+	]
+
+	assert len(section['groups']) == 8
+
+
+def test_visibility_group_summary_excludes_unmeasured_groups():
+	"""Do not rank groups without measured visibility denominators."""
+	section = {
+		'group_count': 2,
+		'groups': [
+			{
+				'id': 0,
+				'total': 0,
+				'flagged_fraction': None,
+			},
+			{
+				'id': 1,
+				'total': 100,
+				'flagged_fraction': 0.5,
+			},
+		],
+	}
+
+	summary = qa.summarize_visibility_groups(section)
+
+	assert summary['group_count'] == 2
+	assert summary['returned_group_count'] == 1
+	assert summary['omitted_group_count'] == 1
+	assert summary['groups'][0]['id'] == 1
+
+
+def test_measurement_set_summary_preserves_spectral_coverage():
+	"""Preserve measured spectral and polarization coverage after compaction."""
+	channels = {
+		'channel_count': 8,
+		'observed_channel_count': 8,
+		'fully_flagged_channel_count': 2,
+		'fully_flagged_channel_ranges': [[0, 1]],
+		'channel_width_sum_with_unflagged_samples_hz': 6.0e6,
+		'flagged_fraction_quantiles': [0.1, 0.2, 0.3, 0.5, 1.0],
+		'quantile_percentiles': [0, 25, 50, 75, 100],
+	}
+
+	polarizations = [{
+		'correlation_index': 0,
+		'casa_correlation_type': 9,
+		'total': 100,
+		'flagged': 40,
+		'unflagged': 60,
+		'flagged_fraction': 0.4,
+	}]
+
+	measurement = {
+		'path': 'target-A.ms',
+		'status': 'COMPLETE',
+		'row_coverage': 1.0,
+		'data_descriptions': [{
+			'status': 'COMPLETE',
+			'data_description_id': 0,
+			'spectral_window_id': 1,
+			'polarization_id': 0,
+			'row_coverage': 1.0,
+			'cross_correlation_channels': channels,
+			'cross_correlation_polarizations': polarizations,
+		}],
+	}
+
+	summary = qa.summarize_measurement_set(measurement)
+
+	group = summary['data_descriptions'][0]
+
+	assert group['spectral_window_id'] == 1
+	assert group['cross_correlation_channels'] == channels
+	assert group['cross_correlation_polarizations'] == polarizations
+	assert group['row_coverage'] == 1.0
+
+
+def test_flag_compaction_preserves_scientific_measurements():
+	"""Keep independent FLAG measurements and provenance in a compact report."""
+	report = {
+		'producer': {
+			'application': 'oxkat',
+			'stage': 'FLAG',
+		},
+		'status': 'COMPLETE',
+		'limitations': [],
+		'diagnostic_errors': [],
+		'coverage': {
+			'measurement_sets': 'COMPLETE',
+			'imaging': 'COMPLETE',
+		},
+		'provenance': {
+			'image_qa': {
+				'source': 'image_qa.json',
+				'sha256': 'a' * 64,
+			},
+		},
+		'summary': {
+			'measurement_sets': [{
+				'row_coverage': 1.0,
+				'data_descriptions': [{
+					'cross_correlation_channels': {
+						'fully_flagged_channel_count': 10,
+					},
+				}],
+			}],
+			'imaging': {
+				'status': 'COMPLETE',
+			},
+		},
+		'diagnostics': {
+			'tricolour': 'x' * 10000,
+			'measurement_sets': 'y' * 10000,
+		},
+	}
+
+	document = json.loads(
+		qa_common.serialize_report(report, max_bytes=2048)
+	)
+
+	assert document['status'] == 'PARTIAL'
+	assert document['coverage'] == report['coverage']
+	assert document['summary'] == report['summary']
+	assert document['provenance'] == report['provenance']
+
+	assert document['report_compaction']['omitted_sections'] == [
+		'measurement_sets',
+		'tricolour',
+	]		
