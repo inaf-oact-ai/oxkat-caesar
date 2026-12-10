@@ -190,6 +190,8 @@ def parse_cubical_log(text, max_details=128):
 		'execution': {
 			'mode': None,
 			'completed_successfully': False,
+			'completion_status': 'UNCONFIRMED',
+			'completion_evidence': None,
 			'solve_seconds': None,
 		},
 		'observation': {},
@@ -231,8 +233,18 @@ def parse_cubical_log(text, max_details=128):
 		if match:
 			result['execution']['mode'] = match.group(1)
 
-		if re.search(r'\|\s*completed successfully\s*$', line):
+		# Recognize successful termination from the CubiCal main logger.
+		# Depending on the effective logging configuration, the message
+		# may follow a pipe separator or a memory-usage diagnostic block.
+		if re.fullmatch(
+			r'\s*INFO\s+(?:\d{2}:\d{2}:\d{2}\s+)?-\s*main\s+'
+			r'(?:\|\s*|\[[^\]\r\n]+\]\s*)?completed successfully\s*',
+			line
+		):
 			result['execution']['completed_successfully'] = True
+			result['execution']['completion_status'] = 'SUCCESS_REPORTED'
+			result['execution']['completion_evidence'] = line.strip()[:500]
+
 
 		match = re.search(
 			r'Time taken for\s+(\w+):\s*(' + _NUMBER + r')\s+seconds',
