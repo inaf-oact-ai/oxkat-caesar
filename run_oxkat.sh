@@ -1065,6 +1065,16 @@ publish_2gc_products() {
 	local workspace_flags="$JOB_DIR/$MS_NAME.flagversions"
 	local staged_flags="$(dirname "$INPUT_MS")/target_ms.flagversions"
 	local published_flags="$OUT_DIR/$MS_NAME.flagversions"
+	
+	local gain_dir="$JOB_DIR/GAINTABLES"
+	local primary_db
+	local primary_skeleton
+	local primary_destination
+	local skeleton_destination
+	local diagnostic_dir
+	local -a primary_databases=()
+	local -a diagnostic_dirs=()
+		
 	local item
 	local destination
 
@@ -1116,16 +1126,91 @@ publish_2gc_products() {
 		return 1
 	fi
 
-	# Require the CubiCal calibration solution products.
-	if [[ ! -d "$JOB_DIR/GAINTABLES" || -L "$JOB_DIR/GAINTABLES" ]]; then
+	# Require the private CubiCal diagnostic directory. The diagnostic
+	# directory alone does not establish that the primary calibration
+	# solutions have been generated.
+	if [[ ! -d "$gain_dir" || -L "$gain_dir" ]]; then
 		echo 'ERROR: Invalid 2GC gain-table directory' >&2
 		return 1
 	fi
 
-	if ! compgen -G "$JOB_DIR/GAINTABLES/delaycal_*" > /dev/null; then
-		echo 'ERROR: 2GC CubiCal calibration solutions are missing' >&2
+	for item in "$gain_dir"/delaycal_*.cc; do
+		# Ignore the unmatched shell glob, but reject dangling links.
+		if [[ ! -e "$item" && ! -L "$item" ]]; then
+			continue
+		fi
+
+		if [[ ! -d "$item" || -L "$item" ]]; then
+			echo "ERROR: Invalid 2GC CubiCal diagnostic directory: $item" >&2
+			return 1
+		fi
+
+		diagnostic_dirs+=("$item")
+	done
+
+	if [[ "${#diagnostic_dirs[@]}" -ne 1 ]]; then
+		echo 'ERROR: Expected exactly one private 2GC CubiCal diagnostic directory' >&2
 		return 1
 	fi
+
+	diagnostic_dir="${diagnostic_dirs[0]}"
+
+	# OXKAT writes the primary delay calibration database into the
+	# execution directory, independently of the CubiCal diagnostic
+	# directory containing the suggested BBC corrections.
+	#
+	# This is a private single-target execution workspace. Reject
+	# ambiguous products rather than select one by filename ordering.
+	for item in "$JOB_DIR"/delaycal_*.parmdb; do
+		if [[ ! -e "$item" && ! -L "$item" ]]; then
+			continue
+		fi
+
+		if [[ ! -f "$item" || -L "$item" || ! -s "$item" ]]; then
+			echo "ERROR: Invalid 2GC primary calibration database: $item" >&2
+			return 1
+		fi
+
+		primary_databases+=("$item")
+	done
+
+	if [[ "${#primary_databases[@]}" -ne 1 ]]; then
+		echo 'ERROR: Expected exactly one primary 2GC calibration database' >&2
+		return 1
+	fi
+
+	primary_db="${primary_databases[0]}"
+	primary_skeleton="${primary_db}.skel"
+
+	# Retain the native skeleton alongside its database. Native
+	# scientific readers may otherwise need to regenerate it.
+	if [[ ! -f "$primary_skeleton" || -L "$primary_skeleton" || ! -s "$primary_skeleton" ]]; then
+		echo "ERROR: Missing or invalid 2GC calibration skeleton: $primary_skeleton" >&2
+		return 1
+	fi
+
+	primary_destination="$gain_dir/$(basename -- "$primary_db")"
+	skeleton_destination="${primary_destination}.skel"
+
+	# Do not overwrite any existing native calibration product.
+	for destination in "$primary_destination" "$skeleton_destination"; do
+		if [[ -e "$destination" || -L "$destination" ]]; then
+			echo "ERROR: Existing 2GC calibration destination: $destination" >&2
+			return 1
+		fi
+	done
+
+	# Keep publication on the same filesystem and avoid an implicit
+	# copy-and-delete operation for large native calibration products.
+	for item in "$primary_db" "$primary_skeleton"; do
+		if [[ "$(stat -c %d -- "$item")" != "$(stat -c %d -- "$gain_dir")" ]]; then
+			echo "ERROR: 2GC calibration publication crosses filesystems: $item" >&2
+			return 1
+		fi
+	done
+
+	echo "INFO: Verified primary 2GC calibration database: $primary_db"
+	echo "INFO: Verified CubiCal diagnostic directory: $diagnostic_dir"
 
 	# Detect optional flag-version histories.
 	if [[ -e "$workspace_flags" || -L "$workspace_flags" ]]; then
@@ -1180,6 +1265,15 @@ publish_2gc_products() {
 			return 1
 		fi
 	fi
+
+	# All scientific sources and publication destinations have now
+	# been validated. Complete the private gain-table directory before
+	# publishing any of the derived scientific directories.
+	echo "INFO: Retaining primary 2GC calibration database: $primary_db"
+	mv -T -- "$primary_db" "$primary_destination" || return 1
+
+	echo "INFO: Retaining primary 2GC calibration skeleton: $primary_skeleton"
+	mv -T -- "$primary_skeleton" "$skeleton_destination" || return 1
 
 	# Publish actual private directories, never symlinks.
 	echo "INFO: Publishing 2GC Measurement Set: $source_ms -> $published_ms"

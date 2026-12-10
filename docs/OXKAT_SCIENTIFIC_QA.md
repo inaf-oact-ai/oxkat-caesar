@@ -551,3 +551,75 @@ python3 /opt/caesar/oxkat_flag_scientific_qa.py \
 
 The --effective-config option must only be used with the
 corresponding active run-local scientific configuration.
+
+## Second-generation calibration diagnostics
+
+### Native calibration product publication
+
+OXKAT second-generation calibration produces native CubiCal
+parameter databases in addition to its imaging products.
+
+The primary calibration database and its associated parameter
+skeleton are retained under the published GAINTABLES directory.
+
+The CubiCal diagnostic directory is retained separately within
+GAINTABLES and may contain suggested baseline-based corrections,
+solver statistics, effective configuration, processing logs and
+diagnostic visualizations.
+
+A suggested baseline-based correction database must not be
+interpreted as the primary antenna-based calibration solution
+database.
+
+Publication validates the primary database and skeleton before
+relocating private scientific products into their published
+destinations.
+
+### Effective configuration diagnostics
+
+CubiCal effective parsets identify the active Jones terms and
+their corresponding solver configuration.
+
+Inactive template sections do not establish that a calibration
+operation was executed.
+
+The deterministic configuration parser preserves the native
+effective options without evaluating configuration expressions.
+
+### Processing log diagnostics
+
+CubiCal processing diagnostics retain reported observation
+dimensions, calibration selection, visibility flagging categories,
+native parameter dimensions, execution timing and available
+chunk-level summary statistics.
+
+Reported solver statistics are not independently measured
+calibration solution counts.
+
+Successful native calibration and successful CASA-format gain
+table export are distinct conditions.
+
+Calibration execution completion does not independently establish
+scientific convergence.
+
+WSClean processing diagnostics distinguish intermediate minor-loop
+events from terminal imaging conditions, including major and minor
+iteration limits.
+
+An iteration-limited deconvolution may produce scientifically
+useful images without establishing threshold convergence.
+
+### Native scientific artifact integrity
+
+Native CubiCal parameter readers can regenerate associated
+parameter skeleton files during database loading.
+
+Scientific diagnostics must not load registered native databases
+in place when doing so could modify their associated artifacts.
+
+Native database inspection must operate on private diagnostic
+copies and be restricted to trusted scientific products.
+
+Native numerical measurement and scientific report integration
+are implemented separately from the configuration and processing
+log parsers.
