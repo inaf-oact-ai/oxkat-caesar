@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
-
+import hashlib
 import numpy as np
 
 
@@ -27,6 +27,9 @@ MAX_CHUNK_ELEMENTS = 1024 * 1024
 MAX_REPORT_BYTES = 256 * 1024
 MAX_DETAIL_GROUPS = 256
 
+# Retain a small deterministic selection of poorly covered scientific
+# groups in the primary summary, independently of detailed diagnostics.
+MAX_SUMMARY_GROUPS = 5
 
 # -----------------------------------------------------------------------------
 # Scientific diagnostic resource management
@@ -241,7 +244,51 @@ def json_safe(value):
 
 	raise TypeError('Unsupported scientific QA JSON value')
 
+def read_bounded_artifact(path, max_bytes):
+	"""Read an ordinary scientific artifact within an explicit byte budget."""
+	path = Path(path)
 
+	if not path.is_file() or path.is_symlink():
+		raise ValueError('Scientific artifact is unavailable')
+
+	if path.stat().st_size > max_bytes:
+		raise QALimitError('Scientific artifact exceeds supported size')
+
+	with path.open('rb') as stream:
+		payload = stream.read(max_bytes + 1)
+
+	if len(payload) > max_bytes:
+		raise QALimitError('Scientific artifact exceeds supported size')
+
+	return payload, hashlib.sha256(payload).hexdigest()
+
+
+def read_json_artifact(path, max_bytes):
+	"""Read a bounded JSON object and retain its content digest."""
+	payload, digest = read_bounded_artifact(path, max_bytes)
+	document = json.loads(payload)
+
+	if not isinstance(document, dict):
+		raise ValueError('Scientific JSON artifact must contain an object')
+
+	return document, digest
+
+
+def read_text_artifact(path, max_bytes):
+	"""Read a bounded scientific text artifact and its content digest."""
+	payload, digest = read_bounded_artifact(path, max_bytes)
+
+	return payload.decode('utf-8', errors='replace'), digest
+
+
+def validate_ms_name(name):
+	"""Validate an explicit published Measurement Set identity."""
+	if not isinstance(name, str) or Path(name).name != name or not name.endswith('.ms'):
+		raise ValueError('Invalid target Measurement Set identity')
+
+	return name
+	
+	
 def read_project_info(results):
 	"""Read the published observation metadata without exposing host paths."""
 	path = Path(results) / 'project_info.json'
@@ -645,6 +692,99 @@ def measure_measurement_set(ms_path, table_factory, budget):
 	return result, metadata
 
 
+def summarize_visibility_groups(section):
+	"""Preserve bounded representative scientific group coverage.
+
+	Group records are selected by measured flagged fraction, not by
+	assumed antenna quality or scientific importance.
+
+	The number of omitted records includes omissions already made by
+	the underlying Measurement Set diagnostic implementation.
+	"""
+	if not isinstance(section, dict):
+		return None
+
+	groups = section.get('groups', [])
+
+	if not isinstance(groups, list):
+		raise ValueError('Invalid visibility group inventory')
+
+	observed = [
+		item for item in groups
+		if item.get('total', 0) > 0
+		and item.get('flagged_fraction') is not None
+	]
+
+	selected = sorted(
+		observed,
+		key=lambda item: (-item['flagged_fraction'], item['id'])
+	)[:MAX_SUMMARY_GROUPS]
+
+	group_count = section.get('group_count', len(groups))
+
+	return {
+		'group_count': group_count,
+		'available_group_record_count': len(groups),
+		'returned_group_count': len(selected),
+		'omitted_group_count': group_count - len(selected),
+		'selection_method': 'highest_measured_flagged_fraction',
+		'groups': selected,
+	}
+
+
+def summarize_data_description(measurement):
+	"""Retain compact spectral and subgroup flagging measurements.
+
+	Data-description identities are preserved so distinct spectral
+	windows and polarization configurations are not combined.
+	"""
+	return {
+		'status': measurement.get('status'),
+		'data_description_id': measurement.get('data_description_id'),
+		'spectral_window_id': measurement.get('spectral_window_id'),
+		'polarization_id': measurement.get('polarization_id'),
+		'rows_total': measurement.get('rows_total'),
+		'rows_processed': measurement.get('rows_processed'),
+		'row_coverage': measurement.get('row_coverage'),
+		'flag_row_true_count': measurement.get('flag_row_true_count'),
+		'all_samples': measurement.get('all_samples'),
+		'cross_correlations': measurement.get('cross_correlations'),
+		'cross_correlation_channels': measurement.get('cross_correlation_channels'),
+		'cross_correlation_polarizations': measurement.get(
+			'cross_correlation_polarizations', []
+		),
+		'cross_correlation_fields': summarize_visibility_groups(
+			measurement.get('cross_correlation_fields')
+		),
+		'cross_correlation_antennas': summarize_visibility_groups(
+			measurement.get('cross_correlation_antennas')
+		),
+		'cross_correlation_scans': summarize_visibility_groups(
+			measurement.get('cross_correlation_scans')
+		),
+	}
+
+
+def summarize_measurement_set(measurement):
+	"""Retain independent final visibility and spectral coverage diagnostics."""
+	return {
+		'path': measurement['path'],
+		'status': measurement['status'],
+		'method': measurement.get('method'),
+		'rows_total': measurement.get('rows_total'),
+		'rows_processed': measurement.get('rows_processed'),
+		'row_coverage': measurement.get('row_coverage'),
+		'fields': measurement.get('fields'),
+		'antenna_count': measurement.get('antenna_count'),
+		'spectral_windows': measurement.get('spectral_windows', []),
+		'all_samples': measurement.get('all_samples'),
+		'cross_correlations': measurement.get('cross_correlations'),
+		'data_descriptions': [
+			summarize_data_description(item)
+			for item in measurement.get('data_descriptions', [])
+		],
+	}
+	
 # -----------------------------------------------------------------------------
 # Bounded scientific QA serialization and atomic publication
 # -----------------------------------------------------------------------------

@@ -623,3 +623,45 @@ copies and be restricted to trusted scientific products.
 Native numerical measurement and scientific report integration
 are implemented separately from the configuration and processing
 log parsers.
+
+### Deterministic 2GC scientific QA producer
+
+The second-generation calibration scientific QA producer is
+implemented in oxkat_2gc_scientific_qa.py.
+
+The producer aggregates effective scientific configuration,
+CubiCal processing diagnostics, native parameter measurements,
+solver statistics, independent Measurement Set flagging
+measurements and family-specific imaging diagnostics.
+
+Native calibration databases are measured without reconstructing
+interpolated solution cubes. Native parameter coverage distinguishes
+omitted coordinates, retained masks, non-finite values and valid
+finite elements.
+
+Complex matrix measurements distinguish diagonal and off-diagonal
+elements. The phase of a zero-valued complex element is not measured.
+
+BBC diagnostics distinguish autocorrelations and the two ordered
+cross-correlation baseline orientations.
+
+Native database and statistics measurements execute in individual
+resource-limited subprocesses using private temporary scientific
+product copies.
+
+Only trusted application-generated native products are supported.
+Resource-limited subprocess execution is not a sandbox for
+untrusted serialized Python objects.
+
+Reported solver convergence fractions outside their physical
+domain are retained as inconsistent diagnostics. They are not
+silently corrected or interpreted as verified convergence.
+
+Native delay parameters remain in native normalized-frequency
+coordinates until their physical conversion has been established.
+
+Image families are assessed independently. Descriptive pre/post
+calibration metric changes do not establish identical effective
+visibility support or independently verified image equivalence.
+
+Diagnostic coverage and scientific acceptance remain separate.

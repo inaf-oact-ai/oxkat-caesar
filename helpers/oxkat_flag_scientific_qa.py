@@ -24,41 +24,30 @@ from oxkat_scientific_qa_common import (
 	read_project_info,
 	write_report,
 	_diagnostic_error as diagnostic_error,
-	read_published_report_status,	
+	read_published_report_status,
+	MAX_SUMMARY_GROUPS,
+	read_json_artifact,
+	validate_ms_name,
+	summarize_visibility_groups,
+	summarize_data_description,
+	summarize_measurement_set,	
 )
-
+from oxkat_imaging_qa_common import (
+	IMAGE_QA_SCHEMA,
+	MAX_IMAGE_QA_BYTES,
+	REQUIRED_IMAGE_KINDS,
+	SUMMARY_IMAGE_KINDS,
+	summarize_image_product,
+	summarize_source_finding,
+	summarize_visual_evidence,
+	summarize_imaging,
+)
 
 SCHEMA_VERSION = '1.0'
 DIAGNOSTIC_VERSION = '1.1'
 
-IMAGE_QA_SCHEMA = 'caesar.oxkat-image-previews.v2'
-
-MAX_IMAGE_QA_BYTES = 16 * 1024 * 1024
 MAX_TRICOLOUR_LOG_BYTES = 32 * 1024 * 1024
 MAX_TRICOLOUR_RECORDS = 100000
-
-# Retain a small deterministic selection of poorly covered scientific
-# groups in the primary summary, independently of detailed diagnostics.
-MAX_SUMMARY_GROUPS = 5
-
-REQUIRED_IMAGE_KINDS = (
-	'mfs_restored_image',
-	'mfs_residual',
-	'initial_cleaning_mask',
-)
-
-SUMMARY_IMAGE_KINDS = (
-	'mfs_dirty_image',
-	'mfs_restored_image',
-	'mfs_residual',
-	'mfs_model',
-	'mfs_point_spread_function',
-	'mfs_primary_beam_corrected_image',
-	'mfs_primary_beam_response',
-	'mfs_weight_map',
-	'initial_cleaning_mask',
-	'refined_cleaning_mask',
-)
 
 TRICOLOUR_RECORD = re.compile(
 	r'^\s*(?P<name>[^:]+):\s*'
@@ -72,31 +61,6 @@ TRICOLOUR_SCOPES = {
 	'Per field:': 'fields',
 	'Per baseline:': 'baselines',
 }
-
-
-
-def read_json_artifact(path, max_bytes):
-	"""Read a bounded JSON object from an ordinary scientific artifact."""
-	path = Path(path)
-
-	if not path.is_file() or path.is_symlink():
-		raise ValueError('Scientific JSON artifact is unavailable')
-
-	if path.stat().st_size > max_bytes:
-		raise QALimitError('Scientific JSON artifact exceeds supported size')
-
-	with path.open('rb') as stream:
-		payload = stream.read(max_bytes + 1)
-
-	if len(payload) > max_bytes:
-		raise QALimitError('Scientific JSON artifact exceeds supported size')
-
-	document = json.loads(payload)
-
-	if not isinstance(document, dict):
-		raise ValueError('Scientific JSON artifact must contain an object')
-
-	return document, hashlib.sha256(payload).hexdigest()
 
 
 def read_flag_configuration(configuration):
@@ -130,106 +94,6 @@ def read_flag_configuration(configuration):
 	return result
 
 
-def validate_ms_name(name):
-	"""Validate an explicit published Measurement Set identity."""
-	if not isinstance(name, str) or Path(name).name != name or not name.endswith('.ms'):
-		raise ValueError('Invalid target Measurement Set identity')
-
-	return name
-
-
-def summarize_visibility_groups(section):
-	"""Preserve bounded representative scientific group coverage.
-
-	Group records are selected by measured flagged fraction, not by
-	assumed antenna quality or scientific importance.
-
-	The number of omitted records includes omissions already made by
-	the underlying Measurement Set diagnostic implementation.
-	"""
-	if not isinstance(section, dict):
-		return None
-
-	groups = section.get('groups', [])
-
-	if not isinstance(groups, list):
-		raise ValueError('Invalid visibility group inventory')
-
-	observed = [
-		item for item in groups
-		if item.get('total', 0) > 0
-		and item.get('flagged_fraction') is not None
-	]
-
-	selected = sorted(
-		observed,
-		key=lambda item: (-item['flagged_fraction'], item['id'])
-	)[:MAX_SUMMARY_GROUPS]
-
-	group_count = section.get('group_count', len(groups))
-
-	return {
-		'group_count': group_count,
-		'available_group_record_count': len(groups),
-		'returned_group_count': len(selected),
-		'omitted_group_count': group_count - len(selected),
-		'selection_method': 'highest_measured_flagged_fraction',
-		'groups': selected,
-	}
-
-
-def summarize_data_description(measurement):
-	"""Retain compact spectral and subgroup flagging measurements.
-
-	Data-description identities are preserved so distinct spectral
-	windows and polarization configurations are not combined.
-	"""
-	return {
-		'status': measurement.get('status'),
-		'data_description_id': measurement.get('data_description_id'),
-		'spectral_window_id': measurement.get('spectral_window_id'),
-		'polarization_id': measurement.get('polarization_id'),
-		'rows_total': measurement.get('rows_total'),
-		'rows_processed': measurement.get('rows_processed'),
-		'row_coverage': measurement.get('row_coverage'),
-		'flag_row_true_count': measurement.get('flag_row_true_count'),
-		'all_samples': measurement.get('all_samples'),
-		'cross_correlations': measurement.get('cross_correlations'),
-		'cross_correlation_channels': measurement.get('cross_correlation_channels'),
-		'cross_correlation_polarizations': measurement.get(
-			'cross_correlation_polarizations', []
-		),
-		'cross_correlation_fields': summarize_visibility_groups(
-			measurement.get('cross_correlation_fields')
-		),
-		'cross_correlation_antennas': summarize_visibility_groups(
-			measurement.get('cross_correlation_antennas')
-		),
-		'cross_correlation_scans': summarize_visibility_groups(
-			measurement.get('cross_correlation_scans')
-		),
-	}
-
-
-def summarize_measurement_set(measurement):
-	"""Retain independent final visibility and spectral coverage diagnostics."""
-	return {
-		'path': measurement['path'],
-		'status': measurement['status'],
-		'method': measurement.get('method'),
-		'rows_total': measurement.get('rows_total'),
-		'rows_processed': measurement.get('rows_processed'),
-		'row_coverage': measurement.get('row_coverage'),
-		'fields': measurement.get('fields'),
-		'antenna_count': measurement.get('antenna_count'),
-		'spectral_windows': measurement.get('spectral_windows', []),
-		'all_samples': measurement.get('all_samples'),
-		'cross_correlations': measurement.get('cross_correlations'),
-		'data_descriptions': [
-			summarize_data_description(item)
-			for item in measurement.get('data_descriptions', [])
-		],
-	}
 
 
 def parse_tricolour_log(path, budget):
@@ -406,198 +270,6 @@ def summarize_tricolour(diagnostics, target):
 		result['status'] = 'PARTIAL' if summaries else 'UNAVAILABLE'
 
 	return result
-
-
-def summarize_image_product(product):
-	"""Preserve scientific measurements without copying preview arrays."""
-	return {
-		'product_id': product.get('product_id'),
-		'source_name': product.get('source_name'),
-		'product_kind': product.get('product_kind'),
-		'imaging_family': product.get('imaging_family'),
-		'is_mask': product.get('is_mask'),
-		'image': product.get('image'),
-		'statistics': product.get('statistics'),
-	}
-
-
-def summarize_source_finding(product):
-	"""Retain quantitative BANE/Aegean measurements and their identity."""
-	source_finding = product.get('source_finding')
-
-	if not isinstance(source_finding, dict):
-		return None
-
-	result = {
-		'product_id': product.get('product_id'),
-		'source_name': product.get('source_name'),
-		'imaging_family': product.get('imaging_family'),
-		'status': source_finding.get('status'),
-		'algorithm': source_finding.get('algorithm'),
-		'duration_seconds': source_finding.get('duration_seconds'),
-	}
-
-	if result['status'] != 'complete':
-		return result
-
-	for name in ('background', 'rms'):
-		diagnostic = source_finding.get(name)
-
-		if isinstance(diagnostic, dict):
-			result[name] = summarize_image_product(diagnostic)
-
-	sources = source_finding.get('sources')
-
-	if isinstance(sources, dict):
-		result['sources'] = {
-			key: sources.get(key)
-			for key in (
-				'component_count',
-				'island_count',
-				'flux_unit_peak',
-				'flux_unit_integrated',
-				'peak_flux',
-				'integrated_flux',
-			)
-		}
-
-		# The full brightest-component list remains in image_qa.json.
-		result['sources']['brightest_components'] = sources.get('brightest_components', [])[:3]
-
-	return result
-
-
-def summarize_visual_evidence(image_qa):
-	"""Associate selected PNGs with original scientific product roles.
-
-	The catalog records available visual diagnostics, not visual inspection
-	or verification of their actual retained artifact contents.
-	"""
-	storage = image_qa.get('preview_storage') or {}
-
-	selected = {
-		Path(name).name: name
-		for name in storage.get('selected_files', [])
-		if isinstance(name, str)
-		and Path(name).parent.as_posix() == 'selected'
-		and name.endswith('.png')
-	}
-
-	records = []
-
-	def append_preview(product, preview, kind=None):
-		"""Retain the scientific role of one individually selected preview."""
-		filename = preview.get('file')
-
-		if not isinstance(filename, str):
-			return
-
-		retained = selected.get(Path(filename).name)
-
-		if retained is None:
-			return
-
-		records.append({
-			'product_id': product.get('product_id'),
-			'source_name': product.get('source_name'),
-			'product_kind': product.get('product_kind'),
-			'imaging_family': product.get('imaging_family'),
-			'preview_kind': kind or preview.get('kind'),
-			'relative_path': 'results/previews/' + retained,
-			'sample_bounds': preview.get('sample_bounds'),
-			'stretch': preview.get('stretch'),
-		})
-
-	for product in image_qa['products']:
-		for preview in product.get('previews', []):
-			append_preview(product, preview)
-
-		source_finding = product.get('source_finding') or {}
-
-		if source_finding.get('status') != 'complete':
-			continue
-
-		brightest = source_finding.get('brightest_source_preview') or {}
-
-		if brightest.get('status') == 'complete':
-			append_preview(product, brightest, kind='brightest_source')
-
-		for name in ('background', 'rms'):
-			diagnostic = source_finding.get(name) or {}
-
-			# Associate derived BANE maps with the restored image family.
-			diagnostic = dict(diagnostic)
-			diagnostic['imaging_family'] = product.get('imaging_family')
-
-			for preview in diagnostic.get('previews', []):
-				append_preview(diagnostic, preview)
-
-	return {
-		'retention_profile': storage.get('retention_profile'),
-		'generated_png_count': storage.get('generated_png_count'),
-		'selected_count': len(selected),
-		'associated_selected_count': len({
-			record['relative_path'] for record in records
-		}),
-		'selected_previews': records,
-		'visual_contents_inspected': False,
-	}
-
-
-def summarize_imaging(image_qa):
-	"""Build a compact imaging summary from the existing imaging QA.
-
-	Preserve all principal MFS products across imaging families.
-	Detailed spectral products and preview arrays remain in image_qa.json.
-	"""
-	if image_qa.get('schema') != IMAGE_QA_SCHEMA:
-		raise ValueError('Unsupported imaging QA schema')
-
-	products = image_qa.get('products')
-
-	if not isinstance(products, list) or not all(isinstance(item, dict) for item in products):
-		raise ValueError('Invalid imaging QA product inventory')
-
-	errors = image_qa.get('errors')
-
-	if not isinstance(errors, list):
-		raise ValueError('Invalid imaging QA error inventory')
-
-	principal = [
-		summarize_image_product(product)
-		for product in products
-		if product.get('product_kind') in SUMMARY_IMAGE_KINDS
-	]
-
-	available_kinds = {product['product_kind'] for product in principal}
-	missing_kinds = sorted(set(REQUIRED_IMAGE_KINDS) - available_kinds)
-
-	source_finding = []
-
-	for product in products:
-		summary = summarize_source_finding(product)
-
-		if summary is not None:
-			source_finding.append(summary)
-
-	return {
-		'status': (
-			'COMPLETE' if not errors and not missing_kinds
-			else 'PARTIAL' if principal else 'UNAVAILABLE'
-		),
-		'schema': image_qa['schema'],
-		'product_count': len(products),
-		'principal_product_count': len(principal),
-		'other_product_count': len(products) - len(principal),
-		'preview_error_count': len(errors),
-		'missing_required_product_kinds': missing_kinds,
-		'imaging_families': image_qa.get('imaging_families'),
-		'imaging_selection': image_qa.get('imaging_selection'),
-		'products': principal,
-		'source_finding_summary': image_qa.get('source_finding_summary'),
-		'source_finding': source_finding,
-		'visual_evidence': summarize_visual_evidence(image_qa),
-	}
 
 
 def generate_flag_report(results, target, target_ms, configuration=None,
