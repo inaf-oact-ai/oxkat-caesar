@@ -665,3 +665,39 @@ calibration metric changes do not establish identical effective
 visibility support or independently verified image equivalence.
 
 Diagnostic coverage and scientific acceptance remain separate.
+
+### Production scientific QA integration
+
+The OXKAT container packages the deterministic scientific QA
+producers for 1GC, FLAG and 2GC together with their shared
+measurement and diagnostic dependencies.
+
+For a successfully executed 2GC stage, the scientific runner:
+
+1. Validates and publishes the derived scientific products.
+2. Publishes project metadata and processing diagnostics.
+3. Generates imaging QA and selected visual previews.
+4. Generates the deterministic scientific_qa.json report.
+5. Writes the final execution manifest.
+
+Scientific QA is an optional diagnostic operation. Its failure,
+unavailability or incomplete measurement coverage does not
+invalidate successfully published scientific processing products.
+
+The 2GC scientific QA invocation uses the effective configuration
+from the private run-specific OXKAT workspace.
+
+The native calibration measurement subprocesses have individual
+resource limits, while the complete scientific QA invocation is
+subject to an outer execution timeout.
+
+The scientific report is generated directly in the results
+directory. Its relative filename is included in the execution
+manifest when the report is available.
+
+The primary CubiCal parameter database, associated skeleton and
+native diagnostic directory remain part of the existing published
+GAINTABLES scientific artifact.
+
+Preparation-only executions do not generate deterministic 2GC
+scientific QA.

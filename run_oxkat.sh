@@ -771,8 +771,8 @@ manifest = {
 		# Optional application-side quantitative scientific diagnostics.
 		'scientific_qa': (
 			artifact('scientific_qa.json')
-			if os.environ['STAGE'] in ('1GC', 'FLAG') else None
-		),	
+			if os.environ['STAGE'] in ('1GC', 'FLAG', '2GC') else None
+		),
 	},
 }
 
@@ -1297,6 +1297,94 @@ publish_2gc_products() {
 }
 
 
+# -----------------------------------------------------------------------------
+# Resolve the target identity used by target-specific scientific diagnostics
+# -----------------------------------------------------------------------------
+resolve_scientific_qa_target() {
+	# An explicitly requested target has already been validated during
+	# scientific workspace preparation.
+	if [[ -n "$TARGET_NAME" ]]; then
+		printf '%s\n' "$TARGET_NAME"
+		return 0
+	fi
+
+	# Preserve the existing single-target invocation contract when the
+	# caller has not explicitly supplied a target argument.
+	/usr/bin/python3 - "$OUT_DIR/project_info.json" "$MS_NAME" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+expected_ms = sys.argv[2]
+
+with path.open(encoding='utf-8') as stream:
+	info = json.load(stream)
+
+if not isinstance(info, dict):
+	raise SystemExit('Invalid project metadata for scientific QA')
+
+names = info.get('target_names')
+measurement_sets = info.get('target_ms')
+
+if (
+	not isinstance(names, list)
+	or not isinstance(measurement_sets, list)
+	or len(names) != 1
+	or len(measurement_sets) != 1
+	or not isinstance(names[0], str)
+	or not names[0].strip()
+	or measurement_sets[0] != expected_ms
+):
+	raise SystemExit('Cannot resolve a unique scientific QA target identity')
+
+print(names[0])
+PY
+}
+
+
+# -----------------------------------------------------------------------------
+# Generate optional deterministic 2GC scientific diagnostics
+# -----------------------------------------------------------------------------
+generate_2gc_scientific_qa() {
+	# This operation is diagnostic only. Failure must not invalidate
+	# successfully published scientific products.
+	if [[ "$RUN" != true || "$STATUS" != completed ]]; then
+		return 0
+	fi
+
+	local qa_target
+
+	if ! qa_target="$(resolve_scientific_qa_target)"; then
+		echo 'WARNING: Cannot resolve the 2GC scientific QA target.' >&2
+		echo 'WARNING: Published scientific products remain available.' >&2
+		return 0
+	fi
+
+	echo 'INFO: Generating deterministic OXKAT 2GC scientific QA...'
+
+	# The current working directory and PYTHONPATH refer to the private
+	# run-local OXKAT workspace, including its effective configuration.
+	#
+	# The native calibration reader manages private diagnostic copies
+	# and its own per-product resource limits. The outer timeout also
+	# bounds the complete diagnostic invocation.
+	if ! timeout --kill-after=30s 960s \
+		/usr/bin/python3 /opt/caesar/oxkat_2gc_scientific_qa.py \
+		--results "$OUT_DIR" \
+		--target "$qa_target" \
+		--target-ms "$MS_NAME" \
+		--output "$OUT_DIR/scientific_qa.json" \
+		--effective-config \
+		--max-seconds 900; then
+
+		echo 'WARNING: OXKAT 2GC scientific QA generation failed or exceeded its time budget.' >&2
+		echo 'WARNING: Published scientific products remain available.' >&2
+	fi
+
+	return 0
+}
+
 on_error() {
 	local code=$?
 
@@ -1521,10 +1609,15 @@ if [[ "$STAGE" == "2GC" ]]; then
 		cp -- "$JOB_DIR/project_info.json" \
 			"$OUT_DIR/project_info.json"
 	fi
-
+	
 	copy_outputs
 	generate_image_previews
-	write_manifest "$STATUS" 0
+
+	# Quantitative diagnostics require the published scientific
+	# products, processing logs and generated imaging QA.
+	generate_2gc_scientific_qa
+
+	write_manifest "$STATUS" 0	
 
 	if [[ "$WAIT_COPY" == true ]]; then
 		echo "INFO: Waiting $COPY_WAIT_TIME seconds after output publication..."

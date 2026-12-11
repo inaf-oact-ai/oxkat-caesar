@@ -3,7 +3,7 @@ From: oxkat-0.41.sif
 
 %labels
     Author CAESAR-REST
-    Description "CAESAR-REST oxkat GET_INFO container, based on oxkat 0.41"
+    Description "CAESAR-REST OXKAT scientific pipeline container, supporting GET_INFO, 1GC, FLAG and 2GC"    
     Application oxkat-caesar
 
 # Build context must contain:
@@ -18,8 +18,12 @@ From: oxkat-0.41.sif
     helpers/oxkat_target_info.py /opt/caesar/oxkat_target_info.py
     helpers/oxkat_ms_identity.py /opt/caesar/oxkat_ms_identity.py
     helpers/oxkat_scientific_qa_common.py /opt/caesar/oxkat_scientific_qa_common.py
+    helpers/oxkat_imaging_qa_common.py /opt/caesar/oxkat_imaging_qa_common.py
+    helpers/oxkat_cubical_qa.py /opt/caesar/oxkat_cubical_qa.py
+    helpers/oxkat_wsclean_qa.py /opt/caesar/oxkat_wsclean_qa.py
     helpers/oxkat_1gc_scientific_qa.py /opt/caesar/oxkat_1gc_scientific_qa.py
-    helpers/oxkat_flag_scientific_qa.py /opt/caesar/oxkat_flag_scientific_qa.py    
+    helpers/oxkat_flag_scientific_qa.py /opt/caesar/oxkat_flag_scientific_qa.py
+    helpers/oxkat_2gc_scientific_qa.py /opt/caesar/oxkat_2gc_scientific_qa.py
     helpers/oxkat_preview.py /opt/caesar/oxkat_preview.py
     helpers/oxkat_preview_layout.py /opt/caesar/oxkat_preview_layout.py
 
@@ -186,9 +190,18 @@ PY
     test -f /opt/caesar/oxkat_scientific_config.py
     test -f /opt/caesar/oxkat_target_info.py
     test -f /opt/caesar/oxkat_ms_identity.py
+    # Verify all scientific QA producers and their shared dependencies.
+    test -f /opt/caesar/oxkat_scientific_qa_common.py
+    test -f /opt/caesar/oxkat_imaging_qa_common.py
+    test -f /opt/caesar/oxkat_cubical_qa.py
+    test -f /opt/caesar/oxkat_wsclean_qa.py
     test -f /opt/caesar/oxkat_1gc_scientific_qa.py
     test -f /opt/caesar/oxkat_flag_scientific_qa.py
-    /usr/bin/python3 /opt/caesar/oxkat_flag_scientific_qa.py --help    
+    test -f /opt/caesar/oxkat_2gc_scientific_qa.py
+
+    /usr/bin/python3 /opt/caesar/oxkat_1gc_scientific_qa.py --help > /dev/null
+    /usr/bin/python3 /opt/caesar/oxkat_flag_scientific_qa.py --help > /dev/null
+    /usr/bin/python3 /opt/caesar/oxkat_2gc_scientific_qa.py --help > /dev/null
     test -x /usr/bin/timeout
     test -x /usr/bin/rclone
 
@@ -222,6 +235,42 @@ assert stats.result()["mean"] == 2.0
 print("OXKAT scientific QA dependencies and quantitative primitives OK")
 '
 
+    # Verify the packaged scientific diagnostic interfaces and native
+    # CubiCal reader without loading any actual calibration products.
+    PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c '
+import sys
+sys.path.insert(0, "/opt/caesar")
+
+from oxkat_1gc_scientific_qa import main as main_1gc
+from oxkat_flag_scientific_qa import generate_flag_report
+from oxkat_2gc_scientific_qa import generate_2gc_report
+from oxkat_imaging_qa_common import summarize_imaging_families
+from oxkat_cubical_qa import (
+    parse_cubical_log,
+    measure_native_database,
+    measure_native_statistics,
+    run_native_measurement,
+)
+from oxkat_wsclean_qa import parse_wsclean_log
+from cubical import param_db
+
+assert callable(main_1gc)
+assert callable(generate_flag_report)
+assert callable(generate_2gc_report)
+assert callable(summarize_imaging_families)
+assert callable(measure_native_database)
+assert callable(measure_native_statistics)
+assert callable(run_native_measurement)
+assert callable(param_db.load)
+
+result = parse_cubical_log("INFO - main | completed successfully")
+assert result["execution"]["completed_successfully"] is True
+
+result = parse_wsclean_log("Maximum number of major iterations reached.")
+assert result["termination"]["reason"] == "MAJOR_ITERATION_LIMIT"
+
+print("OXKAT packaged scientific QA interfaces and native CubiCal dependencies OK")
+'
 
     /usr/bin/python3 -c 'import numpy, astropy'
     
