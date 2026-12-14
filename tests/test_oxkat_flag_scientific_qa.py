@@ -113,6 +113,21 @@ def write_tricolour_log(path):
 	)
 
 
+def write_flag_wsclean_log(path):
+	"""Write a representative iteration-limited FLAG WSClean diagnostic."""
+
+	path.write_text(
+		'Stopped on peak 42.51 uJy, because the minor-loop threshold was reached. '
+		'Continuing cleaning after inversion/prediction round.\n'
+		'0 / 16 sub-images finished.\n'
+		'Maximum number of major iterations was reached: not continuing deconvolution.\n'
+		'20 major iterations were performed.\n'
+		'Inversion: 00:05:20.726012, '
+		'prediction: 00:03:10.110952, '
+		'deconvolution: 02:30:15.619086\n',
+		encoding='utf-8',
+	)
+
 def test_tricolour_flagging_summary(tmp_path):
 	"""Preserve reported fractions and previously unavailable antennas."""
 	path = tmp_path / 'tricolour.log'
@@ -259,6 +274,8 @@ def test_complete_flag_report(tmp_path, monkeypatch):
 
 	write_tricolour_log(results / 'tricolour.log')
 
+	write_flag_wsclean_log(results / 'oxk_WSDBL348.log')
+
 	preview_dir = results / 'previews'
 	preview_dir.mkdir()
 
@@ -313,6 +330,28 @@ def test_complete_flag_report(tmp_path, monkeypatch):
 
 	assert report['summary']['imaging']['status'] == 'COMPLETE'
 	
+	# Complete diagnostic coverage must not imply scientific convergence.
+	termination = report['summary']['processing_termination']['datablind']
+
+	assert termination['status'] == 'COMPLETE'
+	assert termination['major_iterations'] == 20
+	assert termination['parallel_subimages']['total'] == 16
+	assert termination['parallel_subimages']['finished_at_last_reported_summary'] == 0
+
+	assert termination['termination']['reason'] == 'MAJOR_ITERATION_LIMIT'
+	assert termination['termination']['global_convergence_established'] is False
+
+	assert report['coverage']['processing_termination'] == {
+		'datablind': 'COMPLETE',
+	}
+
+	log_path = results / 'oxk_WSDBL348.log'
+
+	assert report['provenance']['wsclean_datablind']['source'] == log_path.name
+	assert report['provenance']['wsclean_datablind']['sha256'] == qa.hashlib.sha256(
+		log_path.read_bytes()
+	).hexdigest()
+		
 	assert report['provenance']['image_qa']['schema'] == qa.IMAGE_QA_SCHEMA
 
 	assert report['provenance']['image_qa']['external_standalone_input'] is False
@@ -528,3 +567,70 @@ def test_flag_compaction_preserves_scientific_measurements():
 		'measurement_sets',
 		'tricolour',
 	]		
+	
+def test_flag_imaging_termination_requires_unique_log(tmp_path):
+	"""Do not select an arbitrary log from an ambiguous diagnostic inventory."""
+
+	write_flag_wsclean_log(tmp_path / 'oxk_WSDBL001.log')
+	write_flag_wsclean_log(tmp_path / 'oxk_WSDBL002.log')
+
+	with pytest.raises(ValueError, match='exactly one'):
+		qa.measure_flag_imaging_termination(tmp_path, Budget(10))
+
+
+def test_flag_imaging_termination_rejects_missing_log(tmp_path):
+	"""Missing imaging diagnostics must not establish termination."""
+
+	with pytest.raises(ValueError, match='exactly one'):
+		qa.measure_flag_imaging_termination(tmp_path, Budget(10))
+
+
+def test_flag_imaging_termination_rejects_symlink(tmp_path):
+	"""Never inspect a symlink as an authoritative published diagnostic."""
+
+	source = tmp_path / 'external.log'
+	write_flag_wsclean_log(source)
+
+	(tmp_path / 'oxk_WSDBL001.log').symlink_to(source)
+
+	with pytest.raises(ValueError):
+		qa.measure_flag_imaging_termination(tmp_path, Budget(10))
+
+
+def test_flag_imaging_termination_preserves_partial_measurement(tmp_path):
+	"""An interrupted imaging log cannot establish global termination."""
+
+	path = tmp_path / 'oxk_WSDBL348.log'
+
+	path.write_text(
+		'Stopped on peak 42.51 uJy, because the minor-loop threshold was reached.\n'
+		'1 / 16 sub-images finished: Continue next major iteration.\n',
+		encoding='utf-8',
+	)
+
+	measurement, provenance = qa.measure_flag_imaging_termination(
+		tmp_path, Budget(10)
+	)
+
+	assert measurement['status'] == 'PARTIAL'
+	assert measurement['termination']['reason'] == 'UNKNOWN'
+	assert measurement['termination']['global_convergence_established'] is False
+	assert measurement['minor_loop_threshold_events'] == 1
+
+	assert provenance['source'] == path.name
+
+
+def test_flag_imaging_termination_preserves_source_fingerprint(tmp_path):
+	"""Bind the scientific termination measurement to its original bytes."""
+
+	path = tmp_path / 'oxk_WSDBL348.log'
+	write_flag_wsclean_log(path)
+
+	measurement, provenance = qa.measure_flag_imaging_termination(
+		tmp_path, Budget(10)
+	)
+
+	assert measurement['major_iterations'] == 20
+	assert provenance['sha256'] == qa.hashlib.sha256(path.read_bytes()).hexdigest()
+	assert provenance['external_standalone_input'] is False
+		

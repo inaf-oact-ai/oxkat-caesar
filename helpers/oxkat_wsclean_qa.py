@@ -168,6 +168,7 @@ def parse_wsclean_log(text, max_details=32):
 		'parallel_subimages': {
 			'total': None,
 			'finished_at_terminal_summary': None,
+			'finished_at_last_reported_summary': None,
 		},
 		'minor_loop_threshold_events': 0,
 		'minor_iteration_limit_events': 0,
@@ -224,6 +225,11 @@ def parse_wsclean_log(text, max_details=32):
 
 			if total > 0 and 0 <= finished <= total:
 				result['parallel_subimages']['total'] = total
+
+				# Preserve the last reported aggregate progress measurement
+				# independently of explicit terminal subimage completion.
+				# Major iteration limits may be announced on a separate line.
+				result['parallel_subimages']['finished_at_last_reported_summary'] = finished
 
 				if 'deconvolution finished' in message:
 					terminal_subimage_summary = finished

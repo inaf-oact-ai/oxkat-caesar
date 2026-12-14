@@ -171,3 +171,53 @@ def test_command_count_budget():
 			'wsclean input.ms\nwsclean input.ms',
 			max_commands=1
 		)
+		
+def test_major_iteration_limit_preserves_last_subimage_progress():
+	"""Preserve FLAG progress without inventing terminal subimage completion."""
+
+	text = '\n'.join((
+		'0 / 16 sub-images finished: Continue next major iteration.',
+		'2 / 16 sub-images finished: Continue next major iteration.',
+		'0 / 16 sub-images finished.',
+		'Maximum number of major iterations was reached: not continuing deconvolution.',
+		'20 major iterations were performed.',
+		TIMINGS,
+	))
+
+	result = parse_wsclean_log(text)
+
+	assert result['status'] == 'COMPLETE'
+	assert result['major_iterations'] == 20
+
+	subimages = result['parallel_subimages']
+
+	assert subimages['total'] == 16
+	assert subimages['finished_at_last_reported_summary'] == 0
+	assert subimages['finished_at_terminal_summary'] is None
+
+	termination = result['termination']
+
+	assert termination['reason'] == 'MAJOR_ITERATION_LIMIT'
+	assert termination['global_convergence_established'] is False
+	assert termination['reported_threshold_completion'] is False
+
+
+def test_last_subimage_progress_preserves_explicit_terminal_summary():
+	"""Retain both progress and actual terminal subimage measurements."""
+
+	text = '\n'.join((
+		'1 / 16 sub-images finished: Continue next major iteration.',
+		'4 / 16 sub-images finished, but nr. of iterations reached at least once: Deconvolution finished.',
+		'6 major iterations were performed.',
+		TIMINGS,
+	))
+
+	result = parse_wsclean_log(text)
+
+	subimages = result['parallel_subimages']
+
+	assert subimages['finished_at_last_reported_summary'] == 4
+	assert subimages['finished_at_terminal_summary'] == 4
+
+	assert result['termination']['reason'] == 'MINOR_ITERATION_LIMIT'
+	assert result['termination']['global_convergence_established'] is False		

@@ -31,6 +31,7 @@ from oxkat_scientific_qa_common import (
 	summarize_visibility_groups,
 	summarize_data_description,
 	summarize_measurement_set,	
+	read_text_artifact,	
 )
 from oxkat_imaging_qa_common import (
 	IMAGE_QA_SCHEMA,
@@ -42,12 +43,14 @@ from oxkat_imaging_qa_common import (
 	summarize_visual_evidence,
 	summarize_imaging,
 )
+from oxkat_wsclean_qa import parse_wsclean_log
 
 SCHEMA_VERSION = '1.0'
-DIAGNOSTIC_VERSION = '1.1'
+DIAGNOSTIC_VERSION = '1.2'
 
 MAX_TRICOLOUR_LOG_BYTES = 32 * 1024 * 1024
 MAX_TRICOLOUR_RECORDS = 100000
+MAX_WSCLEAN_LOG_BYTES = 32 * 1024 * 1024
 
 TRICOLOUR_RECORD = re.compile(
 	r'^\s*(?P<name>[^:]+):\s*'
@@ -271,7 +274,46 @@ def summarize_tricolour(diagnostics, target):
 
 	return result
 
+def measure_flag_imaging_termination(results, budget):
+	"""Measure initial FLAG imaging termination from one verified WSClean log.
 
+	The published FLAG results contain the dedicated datablind WSClean
+	log. Do not select an arbitrary log from an ambiguous inventory or
+	use aggregate execution logs containing multiple processing operations.
+
+	Return the deterministic termination diagnostics together with the
+	original log identity and content fingerprint.
+	"""
+
+	results = Path(results)
+	budget.check()
+
+	# Resolve exactly one dedicated FLAG imaging diagnostic.
+	matches = sorted(results.glob('oxk_WSDBL*.log'))
+
+	if len(matches) != 1:
+		raise ValueError('Expected exactly one FLAG WSClean datablind log')
+
+	path = matches[0]
+
+	# The shared artifact reader enforces ordinary-file and byte limits.
+	text, digest = read_text_artifact(path, MAX_WSCLEAN_LOG_BYTES)
+
+	budget.check()
+
+	# Use the same termination semantics as the 2GC imaging diagnostics.
+	measurement = parse_wsclean_log(text)
+
+	budget.check()
+
+	provenance = {
+		'source': path.name,
+		'sha256': digest,
+		'external_standalone_input': False,
+	}
+
+	return measurement, provenance
+	
 def generate_flag_report(results, target, target_ms, configuration=None,
 		image_qa_path=None, table_factory=None, max_seconds=DEFAULT_MAX_SECONDS):
 	"""Generate the deterministic FLAG scientific QA report.
@@ -303,6 +345,8 @@ def generate_flag_report(results, target, target_ms, configuration=None,
 		'Primary-beam correction can intentionally exclude regions and increase local noise.',
 		'Mask coverage fraction is not established by mask extrema alone.',
 		'Diagnostic preview availability does not establish visual inspection.',
+		'Successful imaging completion and iteration-limited termination do not independently establish global deconvolution convergence.',
+		'Reported subimage progress is distinct from explicitly reported terminal subimage completion.',		
 		'Detailed spectral image products remain in the original imaging QA report. ',
 		'Representative visibility group records are selected by highest measured flagged fraction and are not a representative statistical sample.',
 		'Channel-width sums with unflagged samples describe nominal spectral coverage, not effective sensitivity.',		
@@ -331,6 +375,9 @@ def generate_flag_report(results, target, target_ms, configuration=None,
 			'measurement_sets': [],
 			'flagging': {'status': 'UNAVAILABLE'},
 			'imaging': {'status': 'UNAVAILABLE'},
+			'processing_termination': {
+				'datablind': {'status': 'UNAVAILABLE'},
+			},
 			'source_finding': {},
 			'visual_evidence': {},
 		},
@@ -362,6 +409,17 @@ def generate_flag_report(results, target, target_ms, configuration=None,
 
 	except Exception as exc:
 		errors.append(diagnostic_error('tricolour.log', exc))
+
+	# Measure initial imaging termination independently of image quality
+	# statistics and the presence of successfully published FITS products.
+	try:
+		termination, provenance = measure_flag_imaging_termination(results, budget)
+
+		summary['processing_termination']['datablind'] = termination
+		report['provenance']['wsclean_datablind'] = provenance
+
+	except Exception as exc:
+		errors.append(diagnostic_error('WSClean datablind', exc))
 
 	try:
 		budget.check()
@@ -424,6 +482,10 @@ def generate_flag_report(results, target, target_ms, configuration=None,
 		'measurement_sets': ms_status,
 		'flagging_logs': summary['flagging']['status'],
 		'imaging': summary['imaging']['status'],
+		'processing_termination': {
+			name: value['status']
+			for name, value in summary['processing_termination'].items()
+		},		
 		'source_finding': summary['source_finding'].get('execution_summary'),
 		'effective_configuration_available': bool(report['configuration']),
 		'visual_contents_inspected': False,
@@ -435,9 +497,15 @@ def generate_flag_report(results, target, target_ms, configuration=None,
 		summary['imaging']['status'],
 	)
 
+	termination_status = summary['processing_termination']['datablind']['status']
+
 	if all(status == 'UNAVAILABLE' for status in primary_statuses):
 		report['status'] = 'UNAVAILABLE'
-	elif errors or any(status != 'COMPLETE' for status in primary_statuses):
+	elif (
+		errors
+		or any(status != 'COMPLETE' for status in primary_statuses)
+		or termination_status != 'COMPLETE'
+	):
 		report['status'] = 'PARTIAL'
 
 	return report
